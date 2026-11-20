@@ -57,10 +57,6 @@
 - [[#papers-zotero-librarybib---org-roam][PAPERS (Zotero library.bib -> org-roam)]]
   - [[#citar][Citar]]
   - [[#note-generator--bulk-sync][Note generator & bulk sync]]
-- [[#learning-atlas][Learning Atlas]]
-  - [[#capture-template-s-learning-track][Capture template "s" (learning track)]]
-  - [[#dashboard-learning-block][Dashboard learning block]]
-  - [[#latex-preview-hardening][LaTeX preview hardening]]
 - [[#dashboard][DASHBOARD]]
 - [[#terminal][TERMINAL]]
 - [[#project-management][Project Management]]
@@ -103,7 +99,6 @@
   - [[#git-gutter][Git Gutter]]
   - [[#helpful][Helpful]]
   - [[#multiple-cursors][Multiple Cursors]]
-  - [[#pidev-integration][Pi.dev integration]]
   - [[#adding-some-exec-paths][Adding some exec paths]]
 
 * IMPORTANT PROGRAMS TO LOAD FIRST
@@ -1159,23 +1154,33 @@ Also enables inline images to be enabled by default
              plain "%?"
              :if-new (file+head "Artifacts/${slug}.org" "#+title: ${title}\n#+STARTUP: showeverything\n")
              :unnarrowed t)
-
-            ("s" "learning track"
-             plain "%?"
-             :if-new (file+head "Learning/Scratch/${slug}.org"
-                                "#+title: ${title}\n#+filetags: :learn:\n:PROPERTIES:\n:ID: %(org-id-new)\n:END:\n")
-             :unnarrowed t)
-
             ))
     (setq org-roam-node-display-template (concat "${title:*} " (propertize "${tags:10}" 'face 'org-tag)))
-    (org-roam-db-autosync-mode)
+    ;; Defer the initial DB sync off the startup path; enable autosync on first
+    ;; org-roam use (or after 30s idle) instead of scanning the vault at load.
+    (defun amuzak/org-roam-enable-autosync (&rest _)
+      (unless (bound-and-true-p org-roam-db-autosync-mode)
+        (org-roam-db-autosync-mode 1)))
+    (dolist (cmd '(org-roam-node-find org-roam-node-insert org-roam-capture
+                   org-roam-buffer-toggle org-roam-graph))
+      (advice-add cmd :before #'amuzak/org-roam-enable-autosync))
+    (run-with-idle-timer 30 nil #'amuzak/org-roam-enable-autosync)
     (require 'org-roam-protocol))
 #+end_src
 
 *** Org Agenda Directory
 
 #+begin_src emacs-lisp
-  (setq org-agenda-files '("~/Notes/Brain/Projects/"))
+  ;; Recursive: live boards live in project subdirs (Projects/robotics/Haru/...).
+  ;; Computed fresh on every agenda build so new projects show up automatically.
+  ;; Excludes archive/ subtrees (retired tickets would flood the TODO view).
+  (defun my/org-agenda-files-recursively (&optional _unrestricted)
+    "All .org files under Brain/Projects/, excluding archive subtrees."
+    (seq-remove
+     (lambda (f) (string-match-p "/\\(archive\\)/" f))
+     (directory-files-recursively "~/Notes/Brain/Projects/" "\\.org\\'")))
+
+  (advice-add 'org-agenda-files :override #'my/org-agenda-files-recursively)
 #+end_src
 
 *** Todo Cycling and Colors
@@ -1349,205 +1354,6 @@ and open the note, generating it first if it doesn't exist yet."
                (message "PDF to text conversion complete: converted %d files" n)
                (when (/= (process-exit-status p) 0)
                  (message "pdf2text exited nonzero; some files failed — see *pdf2text*")))))))))
-#+end_src
-
-* Learning Atlas
-
-The AI learning system (pi teaching sessions) keeps its state in
-~/Notes/Brain/Learning/: Theory/ is the lecture material pi writes
-(DAG.org per track + one fact note per node), Progress/ is pi's dated
-session logs and the state.json the dashboard reads, Scratch/ is mine.
-Emacs owns the scaffolding (capture) and the progress display; pi owns
-all writes under Theory/ and Progress/ — Scratch is never touched by pi.
-
-** Capture template "s" (learning track)
-
-#+begin_src emacs-lisp
-  (defvar my/learning-atlas-root (expand-file-name "~/Notes/Brain/Learning/")
-    "Root of the Learning Atlas vault (keep in sync with pi's LEARNING_ROOT).")
-
-  (defconst my/learning-atlas-state-template
-    (concat "{\n"
-            "  \"schema\": \"learn-state/1\",\n"
-            "  \"track\": \"%s\",\n"
-            "  \"updated\": \"%s\",\n"
-            "  \"last_touched\": \"%s\",\n"
-            "  \"streak\": { \"current\": 0, \"longest\": 0, \"checkins\": {} },\n"
-            "  \"level_basis\": { \"quizzes_completed\": 0 },\n"
-            "  \"frontier_proposal\": [],\n"
-            "  \"due\": [],\n"
-            "  \"nodes\": {},\n"
-            "  \"misconception_registry\": {},\n"
-            "  \"reflection_focus\": \"\"\n"
-            "}\n")
-    "Initial state.json template (%s = track slug, then today's date twice).")
-
-  (defun my/learning-atlas-scaffold ()
-    "After capturing a Learning/Scratch note, create the Theory/Progress
-scaffolding for that track (idempotent: open-not-overwrite)."
-    ;; org-capture runs in an INDIRECT buffer of the target file; plain
-    ;; buffer-file-name returns nil there, so resolve through the base buffer.
-    (let ((file (buffer-file-name (or (buffer-base-buffer) (current-buffer)))))
-      (when (and file (string-match-p "/Learning/Scratch/[^/]+\\.org\\'" file))
-        (let* ((slug (replace-regexp-in-string
-                      "[^a-z0-9]+" "-" (downcase (file-name-base file))))
-               ;; pi's track-slug contract: [a-z0-9][a-z0-9-]{0,63}; the
-               ;; file name itself is org-roam's ${slug} (underscores), so
-               ;; re-slugify to hyphens to match pi's track directories.
-               (theory-dir (expand-file-name (concat "Theory/" slug) my/learning-atlas-root))
-               (progress-dir (expand-file-name (concat "Progress/" slug) my/learning-atlas-root))
-               (dag (expand-file-name "DAG.org" theory-dir))
-               (state (expand-file-name "state.json" progress-dir))
-               (today (format-time-string "%Y-%m-%d")))
-          (unless (file-exists-p dag)
-            (make-directory theory-dir t)
-            (with-temp-file dag
-              (insert (format "#+title: %s\n#+filetags: :learn:\n\n* Nodes\n\n* Edges\n" slug))))
-          (unless (file-exists-p state)
-            (make-directory progress-dir t)
-            (with-temp-file state
-              (insert (format my/learning-atlas-state-template slug today today))))))))
-  (add-hook 'org-capture-prepare-finalize-hook #'my/learning-atlas-scaffold)
-#+end_src
-
-The template itself lives in the org-roam capture-templates setq above
-(entry key "s", creating Learning/Scratch/${slug}.org; the hook above
-fires on org-capture-prepare-finalize-hook and creates Theory/<slug>/DAG.org
-+ Progress/<slug>/state.json when missing). Capture via SPC n c, pick "s".
-
-** Dashboard learning block
-
-#+begin_src emacs-lisp
-  (defface my/dashboard-learning-level
-    '((t :inherit success :weight bold))
-    "Face for the track level in the dashboard Learning Atlas block.")
-
-  (defun my/learning-atlas--days-since (date-str)
-    "Whole days between DATE-STR (YYYY-MM-DD, LOCAL calendar date) and today.
-DATE-STR is stored as a plain local calendar date, so it must be encoded in
-LOCAL time — encoding with ZONE=t (UTC) shifts the day boundary in
-non-UTC timezones and makes yesterday look like two days ago."
-    (let ((parts (split-string (string-trim date-str) "-")))
-      (if (and (stringp date-str) (= (length parts) 3))
-          (- (time-to-days (current-time))
-             (time-to-days (encode-time 0 0 0
-                                        (string-to-number (nth 2 parts))
-                                        (string-to-number (nth 1 parts))
-                                        (string-to-number (nth 0 parts)))))
-        9999)))
-
-  (defun my/learning-atlas--level (state)
-    "Live level: quizzes_completed - floor(max(0, idle_days - 7)/7), clamped at 0.
-One level is lost per FULL idle week; integer output."
-    (let* ((basis (cdr (assoc 'level_basis state)))
-           (quizzes (or (and basis (cdr (assoc 'quizzes_completed basis))) 0))
-           (last (cdr (assoc 'last_touched state)))
-           (idle (if (stringp last) (my/learning-atlas--days-since last) 9999))
-           (decay (floor (max 0 (- idle 7)) 7))
-           (level (max 0 (- quizzes decay))))
-      (number-to-string level)))
-
-  (defun my/learning-atlas--relative (days)
-    "Relative last-visited label, same wording as the agenda date faces."
-    (cond ((= days 0) "today")
-          ((= days 1) "yesterday")
-          (t (format "%d days ago" days))))
-
-  (defun my/learning-atlas--strip (checkins)
-    "14-day check-in strip (filled box = checked in that day)."
-    (let ((now (time-to-days (current-time))) (done '()))
-      (dolist (k (cdr (assoc 'checkins checkins)))
-        (let ((parts (split-string (symbol-name (car k)) "-")))
-          (when (= (length parts) 3)
-            (push (time-to-days (encode-time 0 0 0
-                                             (string-to-number (nth 2 parts))
-                                             (string-to-number (nth 1 parts))
-                                             (string-to-number (nth 0 parts))))
-                  done))))
-      (mapconcat
-       (lambda (off)
-         (let ((checked (member (- now off) done)))
-           (propertize (if checked "▣" "▢")
-                       'face (if checked 'success 'shadow))))
-       (number-sequence 0 13) "")))
-
-  (defun my/learning-atlas--entry (track state)
-    "Build one dashboard entry plist for TRACK from STATE (state.json alist)."
-    (let* ((last (cdr (assoc 'last_touched state)))
-           (idle (if (stringp last) (my/learning-atlas--days-since last) 9999))
-           (due (length (cdr (assoc 'due state)))))
-      (list :track track
-            :level (my/learning-atlas--level state)
-            :due due
-            :last (my/learning-atlas--relative idle)
-            :strip (my/learning-atlas--strip (cdr (assoc 'streak state)))
-            :last-date (or last "")
-            :dag (expand-file-name (concat "Theory/" track "/DAG.org") my/learning-atlas-root)
-            :theory (expand-file-name (concat "Theory/" track "/") my/learning-atlas-root))))
-
-  (defun my/learning-atlas-entries ()
-    "One plist per learning track, newest-touched first; nil when none exist."
-    (let ((entries))
-      (let ((progress (expand-file-name "Progress/" my/learning-atlas-root)))
-        (when (file-directory-p progress)
-          (dolist (dir (directory-files progress t "\\`[^.]" nil))
-            (when (file-directory-p dir)
-              (let ((state (ignore-errors (json-read-file (expand-file-name "state.json" dir)))))
-                (when state
-                  (push (my/learning-atlas--entry (or (cdr (assoc 'track state)) (file-name-nondirectory dir)) state)
-                        entries)))))))
-      (sort entries (lambda (a b) (string> (plist-get a :last-date) (plist-get b :last-date))))))
-
-  (defun my/learning-atlas--propertize-item (el)
-    "Format one dashboard line for learning track entry EL."
-    (concat (plist-get el :track)
-            "  " (propertize (concat "lvl " (plist-get el :level)) 'face 'my/dashboard-learning-level)
-            ;; only surface the due count when something is actually due
-            (let ((due (plist-get el :due)))
-              (if (> due 0)
-                  (concat "  " (propertize (concat "due " (number-to-string due)) 'face 'shadow))
-                ""))
-            "  " (propertize (plist-get el :last) 'face 'my/dashboard-agenda-date)
-            "  " (plist-get el :strip)))
-
-  (defun dashboard-insert-learning (list-size)
-    "Add the Learning Atlas section to the dashboard."
-    (let ((entries (my/learning-atlas-entries)))
-      (if (null entries)
-          (progn
-            (dashboard-insert-heading "Learning Atlas:" "e")
-            (insert (propertize "\n    No learning tracks yet — capture one with \"s\" (SPC n c)"
-                                'face 'dashboard-no-items-face)))
-        (dashboard-insert-section
-         "Learning Atlas:"
-         entries
-         list-size
-         'learning
-         "e"
-         `(lambda (&rest _)
-            (let ((dag ,(plist-get el :dag)))
-              (if (and dag (file-exists-p dag))
-                  (find-file-other-window dag)
-                (dired-other-window ,(plist-get el :theory)))))
-         (my/learning-atlas--propertize-item el)))))
-
-  (with-eval-after-load 'dashboard
-    (require 'json) ;; json-read-file is not reliably autoloaded; load before the generator uses it
-    (add-to-list 'dashboard-items '(learning . 5) t)
-    (add-to-list 'dashboard-item-generators '(learning . dashboard-insert-learning))
-    ;; heading icon for the Learning Atlas section (book octicon, rendered
-    ;; through the same dashboard-heading-icon mechanism as builtin sections)
-    (add-to-list 'dashboard-heading-icons '(learning . "nf-oct-book")))
-#+end_src
-
-** LaTeX preview hardening
-
-Keep preview images out of the syncthing vault (ltximg under
-~/.config/emacs/); dvipng is the fast path already installed via MiKTeX.
-
-#+begin_src emacs-lisp
-  (setq org-latex-create-formula-image-program 'dvipng)
-  (setq org-preview-latex-image-directory (expand-file-name "ltximg/" user-emacs-directory))
 #+end_src
 
 * DASHBOARD
@@ -2363,77 +2169,76 @@ Has dependency on transient
 ** GPTel
 
 #+begin_src emacs-lisp
-  (use-package gptel-openrouter
-    :ensure (:host github :repo "bharadswami/gptel-openrouter")
-    :after gptel)
-
-  (use-package gptel
-    :ensure t
-    :config
-    ;; API key is read from ~/.authinfo (machine openrouter.ai).
-    (setq gptel-backend
-          (gptel-openrouter-make-backend "OpenRouter"
-            :key (lambda ()
-                   (auth-source-pick-first-password
-                    :host "openrouter.ai"
-                    :user "apikey"))
-            :stream t))
-
-    (gptel-openrouter-auto-refresh-mode 1)
-
-    (setq gptel-model 'openrouter/auto
-          gptel-use-curl t
-          gptel-default-mode #'org-mode
-          gptel-org-branching-context t
-          gptel-expert-commands t
-          gptel-highlight-methods '(face))
-    (setf (alist-get 'org-mode gptel-prompt-prefix-alist) "@user\n"
-          (alist-get 'org-mode gptel-response-prefix-alist) "@assistant\n")
-    (custom-set-faces
-     '(gptel-response-highlight ((t (:background "#112233" :extend t))))))
-  (add-hook 'gptel-mode-hook (lambda () (gptel-highlight-mode +1)))
+  ;; (use-package gptel-openrouter
+    ;; :ensure (:host github :repo "bharadswami/gptel-openrouter")
+    ;; :after gptel)
+;;  (use-package gptel
+;;    :ensure t
+;;    :config
+;;    ;; API key is read from ~/.authinfo (machine openrouter.ai).
+;;    (setq gptel-backend
+;;          (gptel-openrouter-make-backend "OpenRouter"
+;;            :key (lambda ()
+;;                   (auth-source-pick-first-password
+;;                    :host "openrouter.ai"
+;;                    :user "apikey"))
+;;            :stream t))
+;;
+;;    ;; (gptel-openrouter-auto-refresh-mode 1)
+;;
+;;    (setq gptel-model 'openrouter/auto
+;;          gptel-use-curl t
+;;          gptel-default-mode #'org-mode
+;;          gptel-org-branching-context t
+;;          gptel-expert-commands t
+;;          gptel-highlight-methods '(face))
+;;    (setf (alist-get 'org-mode gptel-prompt-prefix-alist) "@user\n"
+;;          (alist-get 'org-mode gptel-response-prefix-alist) "@assistant\n")
+;;    (custom-set-faces
+;;     '(gptel-response-highlight ((t (:background "#112233" :extend t))))))
+;;  (add-hook 'gptel-mode-hook (lambda () (gptel-highlight-mode +1)))
 #+end_src
 
 Auto save gptel buffers, incase I need to revisit them later on
 
 #+begin_src emacs-lisp
-  (defvar my/gptel-save-dir
-    (expand-file-name "~/.config/emacs/backups/gptel_conversations/")
-    "Directory for auto-saved gptel buffers.")
+  ;; (defvar my/gptel-save-dir
+  ;;   (expand-file-name "~/.config/emacs/backups/gptel_conversations/")
+  ;;   "Directory for auto-saved gptel buffers.")
 
-  (defun my/gptel-auto-save ()
-    "Save the current gptel buffer to `my/gptel-save-dir'."
-    (when gptel-mode
-      (if (buffer-file-name)
-          (save-buffer)
-        (unless (file-directory-p my/gptel-save-dir)
-          (make-directory my/gptel-save-dir t))
-        (let* ((ext (if (eq major-mode 'org-mode) "org" "md"))
-               (slug (replace-regexp-in-string
-                      "[^a-zA-Z0-9_-]" "-"
-                      (downcase (buffer-name))))
-               (timestamp (format-time-string "%Y%m%dT%H%M%S"))
-               (filename (expand-file-name
-                          (format "%s-%s.%s" timestamp slug ext)
-                          my/gptel-save-dir)))
-          (remove-hook 'before-save-hook #'gptel--save-state t)
-          (write-file filename)
-          (add-hook 'before-save-hook #'gptel--save-state nil t)))))
+  ;; (defun my/gptel-auto-save ()
+  ;;   "Save the current gptel buffer to `my/gptel-save-dir'."
+  ;;   (when gptel-mode
+  ;;     (if (buffer-file-name)
+  ;;         (save-buffer)
+  ;;       (unless (file-directory-p my/gptel-save-dir)
+  ;;         (make-directory my/gptel-save-dir t))
+  ;;       (let* ((ext (if (eq major-mode 'org-mode) "org" "md"))
+  ;;              (slug (replace-regexp-in-string
+  ;;                     "[^a-zA-Z0-9_-]" "-"
+  ;;                     (downcase (buffer-name))))
+  ;;              (timestamp (format-time-string "%Y%m%dT%H%M%S"))
+  ;;              (filename (expand-file-name
+  ;;                         (format "%s-%s.%s" timestamp slug ext)
+  ;;                         my/gptel-save-dir)))
+  ;;         (remove-hook 'before-save-hook #'gptel--save-state t)
+  ;;         (write-file filename)
+  ;;         (add-hook 'before-save-hook #'gptel--save-state nil t)))))
 
-  (add-hook 'gptel-post-response-functions
-            (lambda (_ _) (my/gptel-auto-save)))
+  ;; (add-hook 'gptel-post-response-functions
+  ;;           (lambda (_ _) (my/gptel-auto-save)))
 
-  (add-hook 'gptel-mode-hook (lambda () (gptel-highlight-mode +1)))
+  ;; (add-hook 'gptel-mode-hook (lambda () (gptel-highlight-mode +1)))
 #+end_src
 
 ** GPTel Agents
 
 #+begin_src emacs-lisp
-(use-package gptel-agent
-  :ensure (:host github :repo "karthink/gptel-agent")
-  :after gptel
-  :config
-  (gptel-agent-update))
+;; (use-package gptel-agent
+;;   :ensure (:host github :repo "karthink/gptel-agent")
+;;   :after gptel
+;;   :config
+;;   (gptel-agent-update))
 #+end_src
 
 * MISC
@@ -2652,35 +2457,51 @@ Highlight matching symbols in buffer
 ** Git Gutter
 
 #+begin_src emacs-lisp
-  (use-package git-gutter
-    :ensure t
-    :config
-    (setq git-gutter:added-sign "+")
-    (setq git-gutter:deleted-sign "-")
-    (setq git-gutter:modified-sign "~")
+(use-package git-gutter
+  :ensure t
+  ;; Deferred 5 idle-seconds so it never loads inside the elpaca queue-release
+  ;; burst (a stampede of simultaneous :config blocks exhausted process pipes).
+  :defer 5
+  :config
+  (setq git-gutter:update-interval 2)
+  (setq git-gutter:live-update nil)
+  (setq git-gutter:added-sign "+")
+  (setq git-gutter:deleted-sign "-")
+  (setq git-gutter:modified-sign "~")
 
-    (set-face-foreground 'git-gutter:added "green")
-    (set-face-foreground 'git-gutter:deleted "red")
-    (set-face-foreground 'git-gutter:modified "yellow")
-    (setq-default git-gutter:start-revision "HEAD")
-    (global-git-gutter-mode +1))
+  (set-face-foreground 'git-gutter:added "green")
+  (set-face-foreground 'git-gutter:deleted "red")
+  (set-face-foreground 'git-gutter:modified "yellow")
+  (setq-default git-gutter:start-revision "HEAD")
+  ;; The Brain vault is a git repo containing ~70 agenda files; enabling
+  ;; git-gutter there spawns one git process per visited buffer and exhausts
+  ;; the Windows process-pipe quota ("Too many open files"). Disable it for
+  ;; anything under ~/Notes/Brain/.
+  (advice-add 'git-gutter--turn-on :around
+              (lambda (orig)
+                (let ((file (buffer-file-name)))
+                  (unless (and file
+                               (string-match-p "/Notes/Brain/"
+                                               (expand-file-name file)))
+                    (funcall orig)))))
+  (global-git-gutter-mode +1))
 
-  (defun amuzak/git-gutter-refresh ()
-    "Refresh git-gutter for the current buffer if enabled."
-    (when (bound-and-true-p git-gutter-mode)
-      (git-gutter)))
+(defun amuzak/git-gutter-refresh ()
+  "Refresh git-gutter for the current buffer if enabled."
+  (when (bound-and-true-p git-gutter-mode)
+    (git-gutter)))
 
-  (add-hook 'focus-in-hook #'amuzak/git-gutter-refresh)
+(add-hook 'focus-in-hook #'amuzak/git-gutter-refresh)
 
-  (add-function :before window-buffer-change-functions
-                #'amuzak/git-gutter-refresh)
+(add-function :before window-buffer-change-functions
+              #'amuzak/git-gutter-refresh)
 
-  (use-package git-gutter-fringe
-    :ensure t
-    :after git-gutter
-    :config
-    (setq-default fringes-outside-margins t)
-    (fringe-mode '(15 . 15)))
+(use-package git-gutter-fringe
+  :ensure t
+  :after git-gutter
+  :config
+  (setq-default fringes-outside-margins t)
+  (fringe-mode '(15 . 15)))
 #+end_src
 
 ** Helpful
@@ -2699,14 +2520,6 @@ Highlight matching symbols in buffer
     :config
     (global-evil-mc-mode 1)
     (setq evil-mc-key-map nil))
-#+end_src
-
-** Pi.dev integration
-
-#+begin_src emacs-lisp
-(use-package pi-coding-agent
-  :ensure t
-  :init (defalias 'pi 'pi-coding-agent))
 #+end_src
 
 ** Adding some exec paths
