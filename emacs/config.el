@@ -620,6 +620,7 @@ the top visible line instead of leaving it mid-window."
 
 (use-package svg-tag-mode
   :ensure t
+  :hook (org-mode . svg-tag-mode)
   :config
   (defconst date-re "[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}")
   (defconst time-re "[0-9]\\{2\\}:[0-9]\\{2\\}")
@@ -690,8 +691,6 @@ the top visible line instead of leaving it mid-window."
               (svg-tag-make tag :end -1 :inverse t
                             :crop-left t :margin 1 :face 'org-date)))))))
 
-(add-hook 'org-mode-hook 'svg-tag-mode)
-
 (use-package org-modern
   :ensure t
   :hook (org-mode . org-modern-mode)
@@ -731,9 +730,7 @@ the top visible line instead of leaving it mid-window."
 
 (use-package org-modern-indent
   :ensure (:host github :repo "jdtsmith/org-modern-indent")
-  :config ; add late to hook
-  (org-modern-indent-mode 1)
-  (add-hook 'org-mode-hook #'org-modern-indent-mode t))
+  :hook (org-mode . org-modern-indent-mode))
 
 (use-package olivetti
   :ensure t
@@ -800,7 +797,9 @@ the top visible line instead of leaving it mid-window."
 
 (use-package org-download
   :ensure (:host github :repo "abo-abo/org-download")
-  :after org
+  :commands (org-download-screenshot org-download-yank org-download-clipboard
+             org-download-image org-download-edit org-download-delete
+             org-download-replace org-download-rename-last-file org-download-rename-at-point)
   :custom
   (org-download-method 'directory)
   (org-download-image-dir "./images")
@@ -810,13 +809,14 @@ the top visible line instead of leaving it mid-window."
   (when (eq system-type 'windows-nt)
     (setq org-download-screenshot-method
           "powershell -command \"(Get-Clipboard -Format Image).Save('%s')\""))
-  :config
-  (add-hook 'dired-mode-hook 'org-download-enable))
+  :hook (dired-mode . org-download-enable))
 
 (setq org-startup-with-inline-images t)
 
 (use-package org-roam
   :ensure t
+  :commands (org-roam-node-find org-roam-node-insert org-roam-capture
+             org-roam-db-sync org-roam-buffer-toggle org-roam-graph)
   :custom
   (org-roam-directory (file-truename "~/Notes/Brain/"))
   :config
@@ -852,27 +852,72 @@ the top visible line instead of leaving it mid-window."
            :unnarrowed t)
           ))
   (setq org-roam-node-display-template (concat "${title:*} " (propertize "${tags:10}" 'face 'org-tag)))
-  ;; Defer the initial DB sync off the startup path; enable autosync on first
-  ;; org-roam use (or after 30s idle) instead of scanning the vault at load.
+  ;; Defer the initial DB sync off the startup path; autosync is enabled on
+  ;; first org-roam command instead of scanning the vault at load.
   (defun amuzak/org-roam-enable-autosync (&rest _)
     (unless (bound-and-true-p org-roam-db-autosync-mode)
       (org-roam-db-autosync-mode 1)))
   (dolist (cmd '(org-roam-node-find org-roam-node-insert org-roam-capture
                  org-roam-buffer-toggle org-roam-graph))
     (advice-add cmd :before #'amuzak/org-roam-enable-autosync))
-  (run-with-idle-timer 30 nil #'amuzak/org-roam-enable-autosync)
+  )
+
+(with-eval-after-load 'org-protocol
   (require 'org-roam-protocol))
 
-;; Recursive: live boards live in project subdirs (Projects/robotics/Haru/...).
-;; Computed fresh on every agenda build so new projects show up automatically.
-;; Excludes archive/ subtrees (retired tickets would flood the TODO view).
-(defun my/org-agenda-files-recursively (&optional _unrestricted)
-  "All .org files under Brain/Projects/, excluding archive subtrees."
-  (seq-remove
-   (lambda (f) (string-match-p "/\\(archive\\)/" f))
-   (directory-files-recursively "~/Notes/Brain/Projects/" "\\.org\\'")))
+;; Only files with a top-level "* Task Board" heading are agenda files.
+  ;; Files are read without visiting them (visiting ~60 files at startup was
+  ;; the dominant cost of the dashboard agenda). Results are cached by mtime,
+  ;; so repeated agenda builds only stat the files.
+  (defvar my/task-board-cache (make-hash-table :test 'equal)
+    "Map FILE -> (MTIME . HAS-TASK-BOARD).")
 
-(advice-add 'org-agenda-files :override #'my/org-agenda-files-recursively)
+  (defun my/org-file-has-task-board-p (file)
+    "Non-nil if FILE has a \"* Task Board\" heading. Does not visit FILE."
+    (let* ((mtime (file-attribute-modification-time (file-attributes file)))
+           (cached (gethash file my/task-board-cache)))
+      (if (and cached (equal (car cached) mtime))
+          (cdr cached)
+        (let ((hit (with-temp-buffer
+                     (insert-file-contents file)
+                     (goto-char (point-min))
+                     (re-search-forward "^\\* Task Board\\_>" nil t))))
+          (puthash file (cons mtime (and hit t)) my/task-board-cache)
+          (and hit t)))))
+
+  (defvar my/agenda-files-memo nil
+    "Cons of (TIME . FILES) for the last agenda file scan.")
+
+  (defun my/org-agenda-files-recursively (&optional _unrestricted)
+    "Brain .org files containing a \"* Task Board\" heading, excluding archive/.
+The scan is memoized for 60 seconds, since the agenda asks for the list many
+times per build; new Task Board files appear within a minute."
+    (if (and my/agenda-files-memo
+             (< (float-time (time-subtract (current-time) (car my/agenda-files-memo)))
+                60))
+        (cdr my/agenda-files-memo)
+      (let ((files (seq-filter
+                    #'my/org-file-has-task-board-p
+                    (seq-remove
+                     (lambda (f) (string-match-p "/archive/" f))
+                     (directory-files-recursively "~/Notes/Brain/" "\\.org\\'")))))
+        (setq my/agenda-files-memo (cons (current-time) files))
+        files)))
+
+  (advice-add 'org-agenda-files :override #'my/org-agenda-files-recursively)
+
+;; Visiting each agenda file runs vc-git (ls-files, status, rev-parse,
+;; symbolic-ref): ~4 git processes per file, ~200ms each on Windows, and the
+;; dashboard agenda visits ~70 files at startup. Skip vc under the Brain vault.
+(defun my/vc-skip-brain-buffer-p ()
+  (and buffer-file-name
+       (file-in-directory-p buffer-file-name (file-truename "~/Notes/Brain/"))))
+;; after-find-file calls vc-refresh-state directly, so advise that as well.
+(dolist (fn '(vc-find-file-hook vc-refresh-state))
+  (advice-add fn :around
+              (lambda (orig &rest args)
+                (unless (my/vc-skip-brain-buffer-p)
+                  (apply orig args)))))
 
 (setq org-todo-keywords
       '((sequence "TODO(t)" "IN-PROGRESS(i)" "|" "DONE(d)" "CANCELLED(c)")))
@@ -1090,7 +1135,8 @@ and open the note, generating it first if it doesn't exist yet."
               :override #'my/dashboard-agenda--formatted-time))
 
 (use-package ghostel
-  :ensure t)
+  :ensure t
+  :defer t)
 (setopt ghostel-keymap-exceptions
         '("C-c" "C-x" "C-u" "C-h" "M-x" "M-:" "C-\\" "C-/"))
 
@@ -1569,24 +1615,30 @@ and open the note, generating it first if it doesn't exist yet."
 
 (use-package jupyter
   :ensure (:host github :repo "emacs-jupyter/jupyter")
-  :config
-  (require 'jupyter-R)
+  :defer t)
 
-  (org-babel-do-load-languages
-   'org-babel-load-languages
-   '((emacs-lisp . t)
-     (shell . t)
-     (python . t)
-     (jupyter . t)))
-
-  (setq org-babel-default-header-args:jupyter-python
-        '((:session . "py") (:kernel . "python")))
-  (setq org-babel-default-header-args:jupyter-R
-        '((:session . "r") (:kernel . "ir")
-          (:display . "plain")))
-
-  (org-babel-jupyter-override-src-block "python")
-  (org-babel-jupyter-override-src-block "R"))
+;; Jupyter setup costs ~1.5s at startup (kernelspec query + ob-jupyter load),
+;; so it runs once, on the first Babel execute/expand.
+(defvar my/jupyter-babel-ready nil)
+(defun my/jupyter-babel-setup (&rest _)
+  (unless my/jupyter-babel-ready
+    (setq my/jupyter-babel-ready t)
+    (require 'jupyter-R)
+    (org-babel-do-load-languages
+     'org-babel-load-languages
+     '((emacs-lisp . t)
+       (shell . t)
+       (python . t)
+       (jupyter . t)))
+    (setq org-babel-default-header-args:jupyter-python
+          '((:session . "py") (:kernel . "python")))
+    (setq org-babel-default-header-args:jupyter-R
+          '((:session . "r") (:kernel . "ir")
+            (:display . "plain")))
+    (org-babel-jupyter-override-src-block "python")
+    (org-babel-jupyter-override-src-block "R")))
+(advice-add 'org-babel-execute-src-block :before #'my/jupyter-babel-setup)
+(advice-add 'org-babel-expand-src-block :before #'my/jupyter-babel-setup)
 
 (defun my/babel-insert (lang &optional session)
   (let* ((sess (if session (format " :session %s" session) ""))
