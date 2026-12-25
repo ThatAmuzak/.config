@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "autoOpen": true,
+  "zenMode": false,
+  "extensionsCollapsed": false,
+  "extensionsTab": "skills",
+  "disabledSkills": [],
+  "disabledPlugins": [],
+  "disabledMcpServers": [],
+  "disabledMcpTools": [],
+  "skillScope": "project",
+  "skillSort": "group",
+  "mcpScope": "global"
+}

@@ -1,0 +1,263 @@
+"$schema" = 'https://starship.rs/config-schema.json'
+
+palette = "tokyo_night"
+add_newline = true
+command_timeout = 1000
+
+format = """
+[┌─](fg:fg_muted)\
+[](fg:blue)\
+$os\
+$username\
+$hostname\
+[](fg:blue bg:purple)\
+$directory\
+[](fg:purple bg:surface)\
+$git_branch\
+$git_state\
+$git_status\
+$git_metrics\
+$c\
+$cpp\
+$rust\
+$golang\
+$nodejs\
+$bun\
+$python\
+$conda\
+$java\
+$kotlin\
+$php\
+$ruby\
+$lua\
+$docker_context\
+$kubernetes\
+$terraform\
+$aws\
+[](fg:surface)\
+$fill\
+[](fg:surface)\
+$status\
+$jobs\
+$cmd_duration\
+[](fg:teal bg:surface)\
+$time\
+[](fg:teal)\
+\n[└─](fg:fg_muted)$character"""
+
+[palettes.tokyo_night]
+bg_dark = "#16161e"
+surface = "#24283b"
+surface_bright = "#3b4261"
+fg = "#c0caf5"
+fg_muted = "#565f89"
+blue = "#7aa2f7"
+purple = "#9d7cd8"
+mauve = "#bb9af7"
+cyan = "#7dcfff"
+teal = "#73daca"
+green = "#9ece6a"
+yellow = "#e0af68"
+orange = "#ff9e64"
+red = "#f7768e"
+
+[fill]
+symbol = "─"
+style = "fg:surface_bright"
+
+[os]
+disabled = false
+style = "bg:blue fg:bg_dark bold"
+format = "[ $symbol ]($style)"
+
+[os.symbols]
+Windows = "󰍲"
+Ubuntu = "󰕈"
+Debian = "󰣚"
+Arch = "󰣇"
+Fedora = "󰣛"
+Linux = "󰌽"
+Macos = "󰀵"
+Alpine = ""
+
+[username]
+show_always = true
+style_user = "bg:blue fg:bg_dark bold"
+style_root = "bg:blue fg:red bold"
+format = "[$user ]($style)"
+
+[hostname]
+ssh_only = true
+ssh_symbol = "󰣀 "
+style = "bg:blue fg:bg_dark bold"
+format = "[@$ssh_symbol$hostname ]($style)"
+
+[directory]
+style = "bg:purple fg:bg_dark bold"
+read_only = " 󰌾"
+read_only_style = "bg:purple fg:red bold"
+truncation_length = 4
+truncation_symbol = "…/"
+truncate_to_repo = false
+format = "[ 󰉋 $path ]($style)[$read_only]($read_only_style)"
+
+[directory.substitutions]
+"Documents" = "󰈙 Docs"
+"Downloads" = " Downloads"
+"Desktop" = "󰇄 Desktop"
+"Music" = "󰝚 Music"
+"Pictures" = " Pics"
+"Videos" = " Videos"
+".config" = " .config"
+
+[git_branch]
+symbol = " "
+style = "bg:surface fg:mauve bold"
+truncation_length = 40
+format = "[ $symbol$branch(:$remote_branch) ]($style)"
+
+[git_state]
+style = "bg:surface fg:red bold"
+format = "[\\($state( $progress_current/$progress_total)\\) ]($style)"
+
+[git_status]
+style = "bg:surface fg:fg"
+conflicted = "=${count}"
+ahead = "⇡${count}"
+behind = "⇣${count}"
+diverged = "⇕⇡${ahead_count}⇣${behind_count}"
+up_to_date = "✓"
+untracked = "?${count}"
+stashed = " ${count}"
+modified = "!${count}"
+staged = "+${count}"
+renamed = "»${count}"
+deleted = "✘${count}"
+format = "([$conflicted ](bg:surface fg:red bold))([$stashed ](bg:surface fg:cyan))([$staged ](bg:surface fg:green bold))([$modified ](bg:surface fg:yellow bold))([$renamed ](bg:surface fg:mauve))([$deleted ](bg:surface fg:red))([$untracked ](bg:surface fg:orange))([$ahead_behind ](bg:surface fg:cyan bold))([$up_to_date ](bg:surface fg:teal))"
+
+[git_metrics]
+disabled = false
+added_style = "bg:surface fg:green bold"
+deleted_style = "bg:surface fg:red bold"
+format = "([+$added ]($added_style))([-$deleted ]($deleted_style))"
+
+[c]
+symbol = " "
+style = "bg:surface fg:cyan"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[cpp]
+disabled = false
+symbol = " "
+style = "bg:surface fg:blue"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[rust]
+symbol = " "
+style = "bg:surface fg:orange"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[golang]
+symbol = " "
+style = "bg:surface fg:cyan"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[nodejs]
+symbol = " "
+style = "bg:surface fg:green"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[bun]
+symbol = " "
+style = "bg:surface fg:fg"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[python]
+symbol = " "
+style = "bg:surface fg:yellow"
+format = "[ $symbol$version( \\($virtualenv\\))]($style)[ ](bg:surface)"
+
+[conda]
+symbol = " "
+ignore_base = true
+style = "bg:surface fg:teal"
+format = "[ $symbol$environment]($style)[ ](bg:surface)"
+
+[java]
+symbol = " "
+style = "bg:surface fg:orange"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[kotlin]
+symbol = " "
+style = "bg:surface fg:purple"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[php]
+symbol = " "
+style = "bg:surface fg:purple"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[ruby]
+symbol = " "
+style = "bg:surface fg:red"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[lua]
+symbol = " "
+style = "bg:surface fg:blue"
+format = "[ $symbol$version]($style)[ ](bg:surface)"
+
+[docker_context]
+symbol = " "
+style = "bg:surface fg:cyan"
+format = "[ $symbol$context]($style)[ ](bg:surface)"
+
+[kubernetes]
+disabled = false
+symbol = "󱃾 "
+style = "bg:surface fg:blue"
+format = "[ $symbol$context(\\($namespace\\))]($style)[ ](bg:surface)"
+
+[terraform]
+symbol = "󱁢 "
+style = "bg:surface fg:mauve"
+format = "[ $symbol$version $workspace]($style)[ ](bg:surface)"
+
+[aws]
+symbol = " "
+style = "bg:surface fg:orange"
+format = "[ $symbol$profile(\\($region\\))]($style)[ ](bg:surface)"
+
+[status]
+disabled = false
+pipestatus = true
+symbol = "✘"
+style = "bg:surface fg:red bold"
+format = "[ $symbol $status]($style)[ ](bg:surface)"
+
+[jobs]
+symbol = "✦"
+number_threshold = 1
+style = "bg:surface fg:cyan bold"
+format = "[ $symbol $number]($style)[ ](bg:surface)"
+
+[cmd_duration]
+min_time = 100
+show_milliseconds = true
+style = "bg:surface fg:yellow bold"
+format = "[ 󱦟 $duration]($style)[ ](bg:surface)"
+
+[time]
+disabled = false
+time_format = "%H:%M:%S"
+style = "bg:teal fg:bg_dark bold"
+format = "[  $time ]($style)"
+
+[character]
+success_symbol = "[❯](bold fg:green)"
+error_symbol = "[❯](bold fg:red)"
+vimcmd_symbol = "[❮](bold fg:mauve)"
+vimcmd_replace_one_symbol = "[❮](bold fg:yellow)"
+vimcmd_replace_symbol = "[❮](bold fg:orange)"
+vimcmd_visual_symbol = "[❮](bold fg:cyan)"

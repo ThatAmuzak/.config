@@ -1,0 +1,20 @@
+{
+  "global": {
+    "ctrl-space": "mod.open:cli-prefix"
+  },
+  "terminal": {
+    "ctrl-space": "mod.open:cli-prefix",
+    "ctrl-backspace": "send:\u0017",
+    "ctrl-left": "send:\u001bb",
+    "ctrl-right": "send:\u001bf",
+    "ctrl-shift-c": "terminal.copy",
+    "ctrl-shift-v": "terminal.paste",
+    "ctrl-shift-f": "terminal.search",
+    "ctrl-v": "terminal.paste_image",
+    "ctrl-insert": "terminal.copy",
+    "shift-insert": "terminal.paste"
+  },
+  "mod:cli-prefix": {
+    "ctrl-space": "cli-prefix.send-prefix"
+  }
+}

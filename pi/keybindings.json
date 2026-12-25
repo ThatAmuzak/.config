@@ -1,0 +1,6 @@
+{
+  "$schema": "https://pi.dev/schemas/keybindings.schema.json",
+  "app.model.cycleForward": [],
+  "app.session.togglePath": [],
+  "app.models.toggleProvider": []
+}

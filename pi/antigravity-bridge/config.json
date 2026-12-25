@@ -1,0 +1,30 @@
+{
+  "engine": "acp",
+  "mode": "accept-edits",
+  "handoff": "digest",
+  "readOnly": false,
+  "skipPermissions": true,
+  "defaultModel": "gemini-helium",
+  "defaultThinking": "medium",
+  "askTool": true,
+  "webTools": false,
+  "backgroundWatch": true,
+  "bridgeTools": "all",
+  "pollHandoffAfter": 3,
+  "escalateLongToolsMs": 120000,
+  "escalatedTimeoutMs": 1800000,
+  "digest": true,
+  "systemPrompt": true,
+  "inactivityTimeoutMin": 5,
+  "approvals": {
+    "gateMode": "auto",
+    "mode": "ask"
+  },
+  "acp": {
+    "usageEstimate": "estimate",
+    "sessionTimeoutMs": 20000,
+    "sessionRetryOnTimeout": false,
+    "digestMaxChars": 24000,
+    "leanAgentOptIn": false
+  }
+}

@@ -1,370 +1,341 @@
 :root {
-    --rosewater: #f5e0dc;
-    --flamingo: #f2cdcd;
-    --pink: #f5c2e7;
-    --mauve: #cba6f7;
-    --red: #f38ba8;
-    --maroon: #eba0ac;
-    --peach: #fab387;
-    --yellow: #f9e2af;
-    --green: #a6e3a1;
-    --teal: #94e2d5;
-    --sky: #89dceb;
-    --sapphire: #74c7ec;
-    --blue: #89b4fa;
-    --lavender: #b4befe;
-    --text: #cdd6f4;
-    --subtext1: #bac2de;
-    --subtext0: #a6adc8;
-    --overlay2: #9399b2;
-    --overlay1: #7f849c;
-    --overlay0: #6c7086;
-    --surface2: #585b70;
-    --surface1: #45475a;
-    --surface0: #282936;
-    --base: #1e1e2e;
-    --mantle: #181825;
-    --crust: #11111b;
-    --main: #10151d;
+    --background-color: #12151b;
+    --foreground-color: #cdd6f4;
+    --border-color: #313244;
+    --highlight-color: #313244;
+    --blue-color: #89b4fa;
+    --font-family: "JetBrainsMono NFP";
+}
+QToolTip { margin:5px; color: #cdd6f4;font-size:9px; background-color: #12151b; border: 1px solid #313244; border-radius: 5px; }
+*{
+	font-size: 11px;
+	color: var(--foreground-color);
+	font-weight: 400;
+	font-family: var(--font-family);
+	margin: 0;
+	padding: 0;
 }
 .yasb-bar {
-    background-color: #0b0e1a; 
-    padding: 4px 6px;
-    border-radius: 0px;
-}
-/* Global menu section, widgets. labels and icons */
-QToolTip {
-    margin: 6px;
-    color: #cdd6f4;
-    font-size: 12px;
-    background-color: #1e1e2e;
-    border: 0px solid #313244;
-    border-radius: 6px;
-}
-* {
-    font-size: 12px;
-    color: var(--subtext0);
-    font-weight: 600;
-    font-family:  "JetBrainsMono NFP";
-    margin: 0;
-    padding: 0;
+	padding: 0 6px;
+	margin: 0; 
+    background-color: var(--background-color);
 }
 .widget {
-    padding: 0 14px;
+    padding: 0 6px;
     margin: 0;
-    background-color: var(--mantle);
-    margin: 0 1px;
-    border-radius: 4px;
 }
-.icon,
-.power-menu-widget .label {
-    font-family: "JetBrainsMono NFP";
-    font-size: 16px;
-}
-.widget .label {
-    padding: 0 2px 0 2px;
-}
-.home-widget,
-.disk-widget {
-    border-top-left-radius: 16px;
-    border-bottom-left-radius: 16px;
-}
-.power-menu-widget,
-.apps-widget {
-    border-top-right-radius: 16px;
-    border-bottom-right-radius: 16px;
-}
-
-.traffic-widget {
-    min-width: 76px;
-}
-.traffic-widget .label {
-    font-size: 11px;
-}
-.apps-widget .label:hover {
-    color: #fff;
-}
-
-.komorebi-workspaces .offline-status {
-    color: var(--green);
+/* Clock widget */
+.clock-widget .label {
+    font-size: 15px;
+    font-weight: 900;
+    background-color: var(--blue-color);
+    margin: 0;
     padding: 0;
+    color: var(--background-color);
 }
-.komorebi-workspaces .ws-btn {
-    border: none;
-    background-color: var(--overlay1);
-    margin: 0 4px;
-    font-size: 0px;
-    color: transparent;
-    width: 12px;
-    height: 12px;
-    border-radius: 6px;
+.clock-widget .icon {
+    font-size: 38px;
+    margin: 0 -1px;
+    padding: 0;
+    font-weight: 600;
+    color: var(--blue-color)
 }
-.komorebi-workspaces .ws-btn:hover {
-    background-color: var(--subtext1);
+.clock-widget {
+    border-top-left-radius: 18px;
+    border-bottom-right-radius: 18px;
+    padding: 0 15px;
 }
-.komorebi-workspaces .ws-btn.populated {
-    background-color: var(--lavender);
-}
-.komorebi-workspaces .ws-btn.active {
-    color: transparent;
-    background-color: var(--blue);
-    width: 36px;
-    max-width: 36px;
-    height: 12px;
-}
-.komorebi-workspaces .float-override {
-    color: var(--green);
-    padding-left: 6px;
-}
-
-/* Icons settings and colors */
-.home-widget .icon {
-    color: var(--sky);
-    min-width: 25px;
-}
-.cpu-widget .icon {
-    color: var(--green);
-    margin-right: 6px;
-}
-.memory-widget .icon {
-    color: var(--yellow);
-    margin-right: 6px;
-}
-.wifi-widget .icon {
-    color: var(--blue);
-    min-width: 25px;
-}
-.volume-widget .icon {
-    color: var(--pink);
-    min-width: 20px;
-}
-.microphone-widget .icon {
-    color: var(--peach);
-    min-width: 20px;
-}
-.power-menu-widget .label {
-    color: var(--red);
-}
-.disk-widget .icon {
-    color: var(--lavender);
-    min-width: 25px;
-}
-.notification-widget .icon {
-    margin-right: 6px;
-}
-.notification-widget .icon,
-.notification-widget .label {
-    color: var(--sky);
-}
-.weather-widget .icon {
-    color: var(--yellow);
-    font-size: 20px;
-    margin-right: 6px;
-}
-
-/* Popup window style */
 .calendar {
-    background-color: var(--mantle);
+    background-color: var(--background-color);
 }
 .calendar .calendar-table,
 .calendar .calendar-table::item {
-    background-color: transparent;
+    background-color: rgba(17, 17, 27, 0);
     color: rgba(162, 177, 196, 0.85);
+    font-family: 'Segoe UI';
     margin: 0;
     padding: 0;
     border: none;
-    outline: none;
+    outline: none;  
 }
 .calendar .calendar-table::item:selected {
-    color: var(--crust);
-    background-color: var(--blue);
-    border-radius: 10px;
+    color: rgb(255, 255, 255);
+    background-color: var(--highlight-color);
+    border-radius: 9px;
 }
 .calendar .day-label {
-    margin-top: 20px;
+    margin-top: 15px;
 }
 .calendar .day-label,
 .calendar .month-label,
 .calendar .date-label {
-    font-size: 16px;
-    color: var(--subtext0);
-    font-weight: 700;
-    min-width: 180px;
-    max-width: 180px;
+    font-family: 'Segoe UI';
+    font-size: 12px;
+    color: var(--foreground-color);
+    font-weight: 600;
+    min-width: 135px;
+    max-width: 135px;
 }
 .calendar .month-label {
     font-weight: normal;
 }
 .calendar .date-label {
-    font-size: 88px;
+    font-size: 66px;
     font-weight: 900;
-    color: rgb(255, 255, 255);
-    margin-top: -20px;
+    color: #ffffff;
+    margin-top: -15px;
+}
+/* Home menu widget */
+.home-widget .icon {
+    color: #b4befe;
+    font-size: 15px;
+}
+.home-widget .icon:hover {
+    color: #cdd6f4;
 }
 .home-menu {
-    background-color: var(--mantle);
+    background-color:var(--background-color); 
 }
 .home-menu .menu-item {
-    padding: 8px 38px 9px 16px;
-    font-size: 12px;
-    font-family: "JetBrainsMono NFP";
-    color: var(--text);
+    padding: 6px 36px 7px 12px;
+    font-size: 11px;
+    font-family: 'Segoe UI';
+    color: var(--foreground-color); 
     font-weight: 600;
 }
-
 .home-menu .menu-item:hover {
-    background-color: rgba(128, 130, 158, 0.15);
+    background-color:rgba(128, 130, 158, 0.15);
     color: #fff;
 }
-
 .home-menu .separator {
     max-height: 1px;
-    background-color: rgba(128, 130, 158, 0.3);
+    background-color:rgba(128, 130, 158, 0.3);
 }
-.disk-group {
-    background-color: var(--mantle);
-}
-.disk-group-row {
-    min-width: 220px;
-    max-width: 220px;
-    max-height: 40px;
-    margin: 0;
-    padding: 0;
-    border-radius: 6px;
-    border: 1px solid rgba(128, 128, 128, 0);
-
-}
-.disk-group-row:hover {
-    background-color: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-}
-.disk-group-label-bar {
-    max-height: 8px;
-    border: 0px solid rgba(128, 128, 128, 0);
-    background-color: rgba(137, 180, 250, 0.1);
-    border-radius: 4px;
-}
-.disk-group-label-bar::chunk {
-    background-color: rgba(61, 135, 255, 0.3);
-    border-radius: 14px;
-}
-.disk-group-label {
-    font-family: "JetBrainsMono NFP";
-}
-.disk-group-label-size {
-    font-weight: 600;
-    font-family: "JetBrainsMono NFP";
-    font-size: 11px;
-    color: #666879;
-}
-.power-menu-popup {
-    background-color: transparent
+/* Power Menu Widget */
+.power-menu-widget .label { 
+    font-size: 14px;
+    color: #f38ba8;
 }
 .power-menu-popup .button {
-    padding: 0;
-    width: 180px;
-    height: 230px;
-    border-radius: 8px;
-    background-color: var(--mantle);
-    color: var(--text);
-    border-left: 4px solid rgba(58, 59, 83, 0);
-    border-right: 4px solid rgba(58, 59, 83, 0);
-    border-top: 4px solid rgba(58, 59, 83, 0);
-    border-bottom: 4px solid rgba(58, 59, 83, 0);
-    margin: 0px;
+	padding: 0;
+	width: 135px;
+	height: 173px;
+	border-radius: 6px;
+    border:2px solid var(--border-color);
+	background-color: var(--background-color);
+	color:var(--foreground-color);
 }
-.media-widget {
-	margin: 0;
+.power-menu-popup .button:hover {
+	border:2px solid #ffffff
 }
-.media-widget .label {
-    font-size: 14px;
-    padding: 0 0px;
-	background-color: rgba(0, 0, 0, 0.0);
-}
-.media-widget .btn {
-	padding: 0 3px;
-	margin: 4px 0;
-}
-.media-widget .btn.next {
-	border-radius: 14px;
-	font-size: 16px;
-}
-.media-widget .btn.prev {
-	border-radius: 14px;
-	font-size: 16px;
-}
-.media-widget .btn.pause {
-	border-radius: 14px;
-	font-size: 12px;
-    padding: 0 3px;
-}
-.media-widget .btn.play {
-	border-radius: 14px;
-	font-size: 12px;
-    padding: 0 5px;
-}
-.power-menu-popup .button.hover {
-    background-color: var(--base);
-    border-left: 4px solid var(--base);
-    border-right: 4px solid var(--base);
-    border-top: 4px solid var(--base);
-    border-bottom: 4px solid var(--base);
-}
-
 .power-menu-popup .button .label {
-    margin-bottom: 8px;
-    font-size: 16px;
-    font-weight: 500;
-    color: var(--overlay2)
+	margin-bottom: 6px;
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--foreground-color)
 }
 .power-menu-popup .button .icon {
-    font-size: 64px;
-    padding-top: 32px;
-    color: var(--surface2)
+	font-size: 48px;
+	padding-top: 24px;
+	color: var(--foreground-color)
 }
-
-.power-menu-popup .button.cancel .icon {
-    padding: 0;
-    margin: 0;
+/* Volume widget */
+.volume-widget .icon {
+    font-size: 14px;
+    color: #a6e3a1;
+    padding-right: 3px;
 }
-.power-menu-popup .button.cancel .label {
-    color: var(--red);
-    margin: 0;
-}
-.power-menu-popup .button.cancel {
-    height: 32px;
-    border-radius: 4px;
-}
-.weather-card {
-    background-color: var(--mantle)
-}
-.weather-card-today .label {
-    font-size: 13px;
-    font-weight: 600;
-    font-family: "JetBrainsMono NFP";
-}
-.weather-card-today .label.location {
-    font-size: 24px;
-    font-weight: 600;
-}
-.weather-card-day {
-    background-color: var(--base);
-    border: 1px solid rgba(128, 128, 128, 0.21);
-    border-radius: 8px;
-}
-.weather-card-day .label {
-    font-weight: 600;
-    font-family: "JetBrainsMono NFP";
-}
-.weather-card-today .label.arert {
-    font-size: 12px;
-    font-weight: 600;
-    background-color: rgba(247, 199, 42, 0.05);
-    border: 1px solid rgba(247, 209, 42, 0.1);
-    color: rgba(196, 181, 162, 0.85);
-    border-radius: 6px;
-    padding: 5px 0;
+.volume-slider {
+    border: none;
 }
 .audio-menu {
-    background-color: var(--mantle)
+    background-color:var(--background-color); 
+}
+.audio-container .device {
+    background-color:transparent;
+    border: none;
+    padding:5px 6px 5px 3px;
+    margin: 2px 0;
+    font-size: 9px;
+    border-radius: 3px;
+}
+.audio-container .device.selected {
+    background-color: rgba(255, 255, 255, 0.085);
+}
+.audio-container .device:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+}
+/* Weather Widget */
+.weather-widget .icon {
+    font-size: 17px;
+    padding-right: 3px;
+    color: #f9e2af;
+}
+/* Weather card style */
+.weather-card {
+    background-color:var(--background-color);
+}
+ 
+.weather-card-today .label {
+    font-size: 9px;
+}
+.weather-card-today .label.location {
+    font-size: 18px;
+    font-weight: 600;
+}
+.weather-card-today .label.arert {
+    font-size: 9px;
+    font-weight: 600;
+    background-color: rgb(167, 108, 0);
+    color: rgb(255, 255, 255);
+    border-radius: 5px;
+    padding: 4px 0;
+}
+.weather-card-day {
+    border: 1px solid #282936;
+    border-radius: 6px;
+}
+.weather-card-day .label {
+    font-size: 9px;
+}
+/* Komorebi Control Widget */
+.komorebi-control-widget .icon {
+    font-size: 15px;
+}
+.komorebi-control-menu {
+    background-color: var(--background-color)
+}
+.komorebi-control-menu .button {
+    color: rgba(162, 177, 199, 0.4);
+    padding: 6px 12px;
+    font-size: 24px;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.04);
+}
+.komorebi-control-menu .button.active {
+    color: rgb(228, 228, 228);
+    background-color: rgba(255, 255, 255, 0.04);
+}
+.komorebi-control-menu .button:disabled,
+.komorebi-control-menu .button.active:disabled {
+    background-color: rgba(255, 255, 255, 0.01);
+    color: rgba(255, 255, 255, 0.2);
+}
+.komorebi-control-menu .footer .text {
+    font-size: 9px;
+    color: #6c7086;
+}
+/* Komorebi Workspace Widget */
+.komorebi-workspaces .ws-btn {
+    border: none;
+    color:transparent;
+	margin:0 2px;
+    border-radius: 6px;
+    font-size:1px;
+    background-color: #4f5868;
+    height: 12px;
+    width: 12px;
+}
+.komorebi-workspaces .ws-btn:hover {
+    background-color: var(--blue-color)
+}
+.komorebi-workspaces .ws-btn.populated {
+    background-color: #b4befe;
+}
+.komorebi-workspaces .ws-btn.active {
+    width: 35px;
+    max-width: 35px;
+    background-color: var(--blue-color)
+}
+.komorebi-workspaces .float-override {
+    color: #a6e3a1;
+    padding-left: 5px;
+}
+.komorebi-workspaces .workspace-layer {
+    padding-left:5px;
+}
+.komorebi-workspaces .workspace-layer.tiling {
+    color: #a6e3a1;
+}
+.komorebi-workspaces .workspace-layer.floating {
+    color: #eba0ac;
+}
+/* Notifications Widget */
+.notification-widget .icon {
+    font-size: 14px;
+    padding-right: 3px;
+}
+.notification-widget .icon.new-notification {
+    color: var(--blue-color);
+}
+.notification-widget .label.new-notification {
+    color: var(--blue-color)
+}
+
+/* Microphone Widget */
+.microphone-widget .icon {
+    color: #f38ba8;
+    padding-right: 3px;
+}
+.microphone-widget .icon.muted {
+    color: #6c7086;
+}
+.microphone-menu {
+    background-color: var(--background-color);
+}
+.microphone-menu .system-volume-container .volume-slider {
+    border: none;
+}
+.microphone-menu .microphone-container .device {
+    background-color: transparent;
+    border: none;
+    padding: 4px 6px 4px 3px;
+    margin: 2px 0;
+    font-size: 9px;
+    border-radius: 3px;
+}
+.microphone-menu .microphone-container .device.selected {
+    background-color: rgba(255, 255, 255, 0.085);
+}
+.microphone-menu .microphone-container .device:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+}
+/* CPU Widget */
+.cpu-widget .icon {
+    color: #89b4fa;
+    padding-right: 3px;
+}
+/* Memory Widget */
+.memory-widget .icon {
+    color: #b4befe;
+    padding-right: 3px;
+}
+
+/* Battery Widget */
+.battery-widget .icon {
+    color: #a6e3a1;
+    padding-right: 3px;
+}
+.battery-widget .icon.status-critical,
+.battery-widget .label.status-critical {
+    color: #f38ba8;
+}
+.battery-widget .icon.status-low,
+.battery-widget .label.status-low {
+    color: #fab387;
+}
+.battery-widget .icon.status-charging {
+    color: #94e2d5;
+}
+.battery-widget .icon.blink {
+    animation: battery-blink 1s steps(1) infinite;
+}
+@keyframes battery-blink {
+    50% { opacity: 0.25; }
+}
+
+/* WiFi Widget */
+.wifi-widget .icon {
+    color: #94e2d5;
+    padding-right: 3px;
 }

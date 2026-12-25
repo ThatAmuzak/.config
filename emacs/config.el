@@ -1,3 +1,4 @@
+;;; config.el -*- lexical-binding: t; -*-
 ;; (setq debug-on-error t)
 (defvar elpaca-installer-version 0.12)
 (defvar elpaca-directory (expand-file-name "elpaca/" user-emacs-directory))
@@ -342,9 +343,18 @@ the top visible line instead of leaving it mid-window."
     "w w" '(amuzak/save-all-buffers :wk "Save file(s)")
     "q q" '((lambda () (interactive)
               (amuzak/save-all-buffers)
-              (message "All files saved, exiting...")
+              (if (daemonp)
+                  (progn
+                    (message "All files saved, closing frame...")
+                    (delete-frame))
+                (message "All files saved, exiting...")
+                (kill-emacs)))
+            :wk "Save all and quit")
+    "q Q" '((lambda () (interactive)
+              (amuzak/save-all-buffers)
+              (message "All files saved, stopping Emacs daemon...")
               (kill-emacs))
-            :wk "Save all and quit"))
+            :wk "Save all and stop daemon"))
 
   (general-define-key
    :states '(normal visual)
@@ -393,8 +403,6 @@ the top visible line instead of leaving it mid-window."
 
 (set-language-environment "UTF-8")
 
-(setq initial-buffer-choice "~/")
-
 ;; Map backspace to go up a directory in Dired
 (with-eval-after-load 'dired
   (define-key dired-mode-map (kbd "<backspace>") 'dired-up-directory))
@@ -420,31 +428,55 @@ the top visible line instead of leaving it mid-window."
 
 (setq-default tab-width 4)
 
-;; Setting the default font
-(set-face-attribute 'default nil
-                    :font "JetBrainsMono NFM"
-                    :height 110
-                    :weight 'medium)
-;; Setting font for variable pitch
-(set-face-attribute 'variable-pitch nil
-                    :family (or (car (seq-filter
-                                      (lambda (f) (member f (font-family-list)))
-                                      '("Ubuntu" "DejaVu Sans" "Arial")))
-                                "Sans")
-                    :height 140)
-;;Setting font for fixed pitch
-(set-face-attribute 'fixed-pitch nil
-                    :font "JetBrainsMono NFM"
-                    :height 110
-                    :weight 'medium)
+;; Setting the default font (runs immediately in GUI mode, or on first client
+;; frame in daemon mode where no graphical frame exists during init).
+(defvar amuzak/frame-fonts-initialized nil)
 
-;; Makes commented text and keywords  italics
+(defun amuzak/apply-frame-fonts (&optional frame)
+  (let ((frame (or frame (selected-frame))))
+    (when (and (not amuzak/frame-fonts-initialized)
+               (display-graphic-p frame))
+      (setq amuzak/frame-fonts-initialized t)
+      (with-selected-frame frame
+        (let* ((families (font-family-list))
+               (mono-font (or (car (seq-filter
+                                    (lambda (f) (member f families))
+                                    '("FiraCode Nerd Font Mono" "FiraCode Nerd Font" "JetBrainsMono NFM" "JetBrainsMono NF" "Cascadia Mono" "Consolas")))
+                              "Monospace"))
+               (var-font (or (car (seq-filter
+                                   (lambda (f) (member f families))
+                                   '("Ubuntu" "DejaVu Sans" "Arial")))
+                             "Sans"))
+               (icon-font (or (car (seq-filter
+                                    (lambda (f) (member f families))
+                                    '("Symbols Nerd Font Mono" "FiraCode Nerd Font Mono" "FiraCode Nerd Font" "JetBrainsMono NF")))
+                              "Symbols Nerd Font Mono")))
+          (set-face-attribute 'default nil
+                              :font mono-font
+                              :height 110
+                              :weight 'medium)
+          (set-face-attribute 'variable-pitch nil
+                              :family var-font
+                              :height 140)
+          (set-face-attribute 'fixed-pitch nil
+                              :font mono-font
+                              :height 110
+                              :weight 'medium)
+          (add-to-list 'default-frame-alist `(font . ,(concat mono-font "-11")))
+          (setq nerd-icons-font-family icon-font)
+          (when (eq system-type 'windows-nt)
+            (set-fontset-font t 'emoji "Segoe UI Emoji" nil 'prepend)
+            (set-fontset-font t 'symbol "Segoe UI Symbol" nil 'prepend)))))))
+
+(amuzak/apply-frame-fonts)
+(add-hook 'after-make-frame-functions #'amuzak/apply-frame-fonts)
+
+;; Makes commented text and keywords italics
 (set-face-attribute 'font-lock-comment-face nil
                     :slant 'italic)
 (set-face-attribute 'font-lock-keyword-face nil
                     :slant 'italic)
 
-(add-to-list 'default-frame-alist '(font . "JetBrainsMono NFM-11"))
 (setq-default line-spacing 0.12)
 
 (global-set-key (kbd "C-=") 'text-scale-increase)
@@ -455,17 +487,37 @@ the top visible line instead of leaving it mid-window."
 
 (use-package nerd-icons
   :ensure t
-  :config
-  (setq nerd-icons-font-family "Symbols Nerd Font Mono"))
+  :init
+  (setq nerd-icons-font-family
+        (or (and (display-graphic-p)
+                 (car (seq-filter
+                       (lambda (f) (member f (font-family-list)))
+                       '("Symbols Nerd Font Mono" "FiraCode Nerd Font Mono" "FiraCode Nerd Font" "JetBrainsMono NF"))))
+            "Symbols Nerd Font Mono")))
 
 (use-package nerd-icons-dired
   :ensure t
   :hook (dired-mode . nerd-icons-dired-mode))
 
-;; Windows doesn't auto-fallback to emoji fonts like fontconfig does on Linux
-(when (eq system-type 'windows-nt)
-  (set-fontset-font t 'emoji "Segoe UI Emoji" nil 'prepend)
-  (set-fontset-font t 'symbol "Segoe UI Symbol" nil 'prepend))
+(use-package ligature
+  :ensure t
+  :config
+  (ligature-set-ligatures 'prog-mode
+                          '("www" "**" "***" "**/" "*>" "*/" "\\\\" "\\\\\\" "{-" "::"
+                            ":::" ":=" "!!" "!=" "!==" "-}" "----" "-->" "->" "->>"
+                            "-<" "-<<" "-~" "#{" "#[" "##" "###" "####" "#(" "#?" "#_"
+                            "#_(" ".-" ".=" ".." "..<" "..." "?=" "??" ";;" "/*" "/**"
+                            "/=" "/==" "/>" "//" "///" "&&" "||" "||=" "|=" "|>" "^=" "$>"
+                            "++" "+++" "+>" "=:=" "==" "===" "==>" "=>" "=>>" "<="
+                            "=<<" "=/=" ">-" ">=" ">=>" ">>" ">>-" ">>=" ">>>" "<*"
+                            "<*>" "<|" "<|>" "<$" "<$>" "<!--" "<-" "<--" "<->" "<+"
+                            "<+>" "<=" "<==" "<=>" "<=<" "<>" "<<" "<<-" "<<=" "<<<"
+                            "<~" "<~~" "</" "</>" "~@" "~-" "~>" "~~" "~~>" "%%"))
+  ;; Keep Org headings (**) and rules (----) untouched; enable arrows/comparisons.
+  (ligature-set-ligatures 'org-mode
+                          '("->" "<-" "<->" "-->" "<--" "=>" "==>" "<=>"
+                            "<=" ">=" "!=" "!==" "==" "==="))
+  (global-ligature-mode t))
 
 (menu-bar-mode -1)
 (tool-bar-mode -1)
@@ -620,7 +672,13 @@ the top visible line instead of leaving it mid-window."
 
 (use-package svg-tag-mode
   :ensure t
-  :hook (org-mode . svg-tag-mode)
+  :commands (svg-tag-mode)
+  :init
+  (defun amuzak/maybe-svg-tag-mode ()
+    "Enable `svg-tag-mode' only when a graphical frame is available."
+    (when (display-graphic-p)
+      (svg-tag-mode 1)))
+  (add-hook 'org-mode-hook #'amuzak/maybe-svg-tag-mode)
   :config
   (defconst date-re "[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}")
   (defconst time-re "[0-9]\\{2\\}:[0-9]\\{2\\}")
@@ -695,15 +753,24 @@ the top visible line instead of leaving it mid-window."
   :ensure t
   :hook (org-mode . org-modern-mode)
   :config
-  (modify-all-frames-parameters
-   '((right-divider-width . 0)
-     (internal-border-width . 0)))
-  (dolist (face '(window-divider
-                  window-divider-first-pixel
-                  window-divider-last-pixel))
-    (face-spec-reset-face face)
-    (set-face-foreground face (face-attribute 'default :background)))
-  (set-face-background 'org-block (color-darken-name (face-attribute 'default :background) 30))
+  (defun amuzak/org-modern-apply-faces (&optional frame)
+    (let ((frame (or frame (selected-frame))))
+      (when (display-graphic-p frame)
+        (with-selected-frame frame
+          (modify-all-frames-parameters
+           '((right-divider-width . 0)
+             (internal-border-width . 0)))
+          (let ((bg (face-attribute 'default :background nil t)))
+            (when (and (stringp bg)
+                       (not (member bg '("unspecified" "unspecified-bg"))))
+              (dolist (face '(window-divider
+                              window-divider-first-pixel
+                              window-divider-last-pixel))
+                (face-spec-reset-face face)
+                (set-face-foreground face bg))
+              (set-face-background 'org-block (color-darken-name bg 30))))))))
+  (amuzak/org-modern-apply-faces)
+  (add-hook 'after-make-frame-functions #'amuzak/org-modern-apply-faces)
   (setq org-modern-hide-stars " ")
   (setq org-modern-fold-stars
       '(("" . "")
@@ -1098,7 +1165,12 @@ and open the note, generating it first if it doesn't exist yet."
   :config
   ;; (add-hook 'elpaca-after-init-hook #'dashboard-insert-startupify-lists)
   ;; (add-hook 'elpaca-after-init-hook #'dashboard-initialize)
-  (dashboard-setup-startup-hook))
+  (dashboard-setup-startup-hook)
+  ;; Open *dashboard* for new emacsclient -c frames when no file is passed.
+  (setq initial-buffer-choice
+        (lambda ()
+          (dashboard-open)
+          (get-buffer dashboard-buffer-name))))
 (with-eval-after-load 'dashboard
   (defun my/dashboard-replace-displayable (str)
     str)
@@ -1206,7 +1278,7 @@ and open the note, generating it first if it doesn't exist yet."
                       "lazygit")))))
 
 (defun amuzak/projectile-root-outermost-git (dir)
-  (when-let ((root (projectile-root-bottom-up dir '(".git"))))
+  (when-let* ((root (projectile-root-bottom-up dir '(".git"))))
     (let ((candidate root))
       (while (and candidate
                   (file-regular-p (expand-file-name ".git" candidate)))
@@ -1369,8 +1441,8 @@ and open the note, generating it first if it doesn't exist yet."
           amuzak/lsp-diag-shown-point nil))
 
   (defun amuzak/lsp-ui-doc--exit-focus ()
-    (when-let ((pv (buffer-local-value 'lsp-ui-doc--parent-vars (current-buffer)))
-               (src (plist-get pv :buffer)))
+    (when-let* ((pv (buffer-local-value 'lsp-ui-doc--parent-vars (current-buffer)))
+                (src (plist-get pv :buffer)))
       (with-current-buffer src
         (amuzak/lsp-ui-doc--clear)))
     (lsp-ui-doc-hide))
@@ -1519,7 +1591,13 @@ and open the note, generating it first if it doesn't exist yet."
                        :files (:defaults "*.el" "*.py" "acm" "core" "langserver" "multiserver" "resources")
                        :build (:not compile))
   :hook ((org-src-mode) . lsp-bridge-mode)
-  :config (setq lsp-bridge-python-command "python")
+  :config (setq lsp-bridge-python-command
+                (let ((venv-py (expand-file-name
+                                (if (eq system-type 'windows-nt)
+                                    ".venv/Scripts/python.exe"
+                                  ".venv/bin/python")
+                                user-emacs-directory)))
+                  (if (file-exists-p venv-py) venv-py "python")))
   :init (setq lsp-bridge-enable-diagnostics nil
               acm-enable-search-file-words t
               acm-backend-search-sdcv-words-dictionary nil
@@ -1709,7 +1787,7 @@ and open the note, generating it first if it doesn't exist yet."
 (setq flycheck-disabled-checkers '(org-lint))
 
 (use-package tex
-  :ensure auctex
+  :ensure (auctex :type tar)
   :defer t
   :config
   (setq TeX-command-default "LaTeXMk")
@@ -1736,7 +1814,9 @@ and open the note, generating it first if it doesn't exist yet."
               (add-hook 'after-save-hook
                         (lambda () (TeX-command "LaTeXMk" 'TeX-master-file -1))
                         nil t))))
-(server-start)
+(require 'server)
+(unless (or (daemonp) (server-running-p))
+  (server-start))
 
 (use-package evil-tex
   :ensure t
@@ -2017,4 +2097,19 @@ and open the note, generating it first if it doesn't exist yet."
   (setq evil-mc-key-map nil))
 
 (when (eq system-type 'windows-nt)
-  (add-to-list 'exec-path "C:/bin/"))
+  (add-to-list 'exec-path "C:/bin/")
+  (dolist (dir (list (expand-file-name "~/.local/bin")
+                     (expand-file-name "~/.dotnet/tools")
+                     (expand-file-name ".venv/Scripts" user-emacs-directory)))
+    (when (file-directory-p dir)
+      (add-to-list 'exec-path dir)
+      (let* ((native-dir (convert-standard-filename dir))
+             (current-path (or (getenv "PATH") ""))
+             (entries (split-string current-path path-separator t))
+             (norm-dir (downcase (directory-file-name dir))))
+        (unless (seq-some
+                 (lambda (p)
+                   (string= norm-dir
+                            (downcase (directory-file-name (expand-file-name p)))))
+                 entries)
+          (setenv "PATH" (concat native-dir path-separator current-path)))))))

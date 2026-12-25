@@ -1,6 +1,4 @@
 os:
   editPreset: "nvim"
-git:
-  pagers:
-    - colorArg: always
-      pager: diff-so-fancy
+gui:
+  commitGraphStyle: classic

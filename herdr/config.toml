@@ -1,0 +1,16 @@
+onboarding = false
+
+[terminal]
+default_shell = 'C:\Users\risha\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe'
+
+[keys]
+prefix = "ctrl+space"
+
+[ui]
+prompt_new_tab_name = false
+
+[ui.sound]
+enabled = false
+
+[ui.toast]
+delivery = "herdr"

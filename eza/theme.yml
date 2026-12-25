@@ -1,0 +1,228 @@
+colourful: true
+
+filekinds:
+  normal: { foreground: "#ffffff" }
+  directory: { foreground: "#ffffff" }
+  symlink: { foreground: "#ffffff" }
+  pipe: { foreground: "#ffffff" }
+  block_device: { foreground: "#ffffff" }
+  char_device: { foreground: "#ffffff" }
+  socket: { foreground: "#ffffff" }
+  special: { foreground: "#ffffff" }
+  executable: { foreground: "#ffffff" }
+  mount_point: { foreground: "#ffffff" }
+
+perms:
+  user_read: { foreground: "#c0caf5" }
+  user_write: { foreground: "#e0af68" }
+  user_execute_file: { foreground: "#9ece6a" }
+  user_execute_other: { foreground: "#7dcfff" }
+  group_read: { foreground: "#a9b1d6" }
+  group_write: { foreground: "#e0af68" }
+  group_execute: { foreground: "#9ece6a" }
+  other_read: { foreground: "#787c99" }
+  other_write: { foreground: "#f7768e" }
+  other_execute: { foreground: "#9ece6a" }
+  special_user_file: { foreground: "#bb9af7" }
+  special_other: { foreground: "#bb9af7" }
+  attribute: { foreground: "#787c99" }
+
+size:
+  major: { foreground: "#c0caf5" }
+  minor: { foreground: "#7dcfff" }
+  number_byte: { foreground: "#c0caf5" }
+  number_kilo: { foreground: "#7dcfff" }
+  number_mega: { foreground: "#e0af68" }
+  number_giga: { foreground: "#ff9e64" }
+  number_huge: { foreground: "#f7768e" }
+  unit_byte: { foreground: "#9aa5ce" }
+  unit_kilo: { foreground: "#7dcfff" }
+  unit_mega: { foreground: "#e0af68" }
+  unit_giga: { foreground: "#ff9e64" }
+  unit_huge: { foreground: "#f7768e" }
+
+date: { foreground: "#c0caf5" }
+
+git:
+  new: { foreground: "#9ece6a" }
+  modified: { foreground: "#e0af68" }
+  deleted: { foreground: "#f7768e" }
+  renamed: { foreground: "#7dcfff" }
+  typechange: { foreground: "#bb9af7" }
+  ignored: { foreground: "#565f89" }
+  conflicted: { foreground: "#f7768e", is_bold: true }
+
+git_repo:
+  branch_main: { foreground: "#9ece6a" }
+  branch_other: { foreground: "#bb9af7" }
+  git_clean: { foreground: "#73daca" }
+  git_dirty: { foreground: "#e0af68" }
+
+symlink_path: { foreground: "#c0caf5" }
+control_char: { foreground: "#f7768e" }
+broken_symlink: { foreground: "#f7768e" }
+punctuation: { foreground: "#787c99" }
+
+filenames:
+  Desktop: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  Documents: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  Downloads: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  Music: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#73daca" } } }
+  Pictures: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  Videos: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  Contacts: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#73daca" } } }
+  Favorites: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  Links: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  "Saved Games": { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  Searches: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  OneDrive: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  Dev: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  Notes: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  scoop: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  ".config": { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  ".git": { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  ".github": { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  ".vscode": { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  ".cache": { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#787c99" } } }
+  src: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  lib: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#73daca" } } }
+  bin: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  dist: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  build: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  target: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  docs: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  doc: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  test: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  tests: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  node_modules: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  scripts: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  assets: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  public: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  config: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  tmp: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#787c99" } } }
+  logs: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  README.md: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  LICENSE: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  Dockerfile: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  docker-compose.yml: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  Makefile: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  package.json: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  Cargo.toml: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  pyproject.toml: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  go.mod: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  ".gitignore": { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  ".gitattributes": { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  ".env": { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+
+extensions:
+  ps1: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  psm1: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  psd1: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  sh: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  bash: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  zsh: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  fish: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#73daca" } } }
+  bat: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  cmd: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+
+  js: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  mjs: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  cjs: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  jsx: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  ts: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  mts: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  cts: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  tsx: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  html: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  htm: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  css: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  scss: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  sass: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  vue: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  svelte: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  astro: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+
+  py: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  pyi: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  ipynb: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+
+  rs: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  go: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  c: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  h: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  cpp: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  hpp: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  cc: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  cs: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  java: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  kt: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  swift: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  zig: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+
+  lua: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  rb: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  php: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  sql: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  r: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  el: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  org: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#73daca" } } }
+
+  json: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  jsonc: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  yaml: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  yml: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  toml: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  ini: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9aa5ce" } } }
+  xml: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  csv: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  tsv: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  env: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  conf: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9aa5ce" } } }
+  cfg: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9aa5ce" } } }
+  lock: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#787c99" } } }
+
+  md: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  markdown: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7dcfff" } } }
+  txt: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#c0caf5" } } }
+  pdf: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  doc: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  docx: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+  xls: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  xlsx: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  ppt: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  pptx: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  log: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#787c99" } } }
+
+  png: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  jpg: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  jpeg: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  gif: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  webp: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  svg: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  ico: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  bmp: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#bb9af7" } } }
+  mp4: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  mkv: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  mov: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  avi: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  webm: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  mp3: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#73daca" } } }
+  wav: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#73daca" } } }
+  flac: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#73daca" } } }
+  ogg: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#73daca" } } }
+
+  zip: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  tar: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  gz: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  bz2: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  xz: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  7z: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  rar: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#ff9e64" } } }
+  exe: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  msi: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  dll: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#7aa2f7" } } }
+
+  pem: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#e0af68" } } }
+  key: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#f7768e" } } }
+  crt: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#9ece6a" } } }
+  pub: { filename: { foreground: "#ffffff" }, icon: { style: { foreground: "#73daca" } } }
