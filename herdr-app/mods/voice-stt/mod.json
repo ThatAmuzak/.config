@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Voice Dictation",
+  "overlay": {
+    "kind": "popup",
+    "frame": "none",
+    "at": "top",
+    "offset": 58,
+    "width": 580,
+    "height": 440
+  }
+}

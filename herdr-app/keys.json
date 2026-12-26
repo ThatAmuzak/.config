@@ -1,6 +1,9 @@
 {
   "global": {
-    "ctrl-space": "mod.open:cli-prefix"
+    "ctrl-space": "mod.open:cli-prefix",
+    "ctrl-=": "app.zoom_in",
+    "ctrl-+": "app.zoom_in",
+    "ctrl--": "app.zoom_out"
   },
   "terminal": {
     "ctrl-space": "mod.open:cli-prefix",

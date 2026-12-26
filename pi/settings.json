@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.11.0",
+  "lastChangelogVersion": "1.12.0",
   "theme": "dark",
   "tuiMode": "regular",
   "externalEditor": "nvim",
@@ -19,7 +19,7 @@
   "extensionChangelogVersions": {
     "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.49.0",
     "{\"source\":\"npm:pi-open-tui\",\"scope\":\"user\"}": "0.5.1",
-    "{\"source\":\"npm:@estebanforge/pi-antigravity-bridge\",\"scope\":\"user\"}": "1.24.1",
+    "{\"source\":\"npm:@estebanforge/pi-antigravity-bridge\",\"scope\":\"user\"}": "1.24.3",
     "{\"source\":\"npm:pi-herdr-agents\",\"scope\":\"user\"}": "3.12.1"
   },
   "hideThinkingBlock": false

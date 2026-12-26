@@ -332,7 +332,7 @@
                         "pane": {
                           "header": {
                             "content": {
-                              "mod": "sheet-pane"
+                              "mod": "sheet-pane-files"
                             },
                             "height": 32,
                             "program_background": true
@@ -362,6 +362,16 @@
                       },
                       "content": {
                         "mod": "auto-agents"
+                      }
+                    },
+                    {
+                      "id": "auto-files",
+                      "type": "block",
+                      "size": {
+                        "px": 1
+                      },
+                      "content": {
+                        "mod": "auto-files"
                       }
                     }
                   ]

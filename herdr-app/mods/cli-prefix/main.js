@@ -9,10 +9,14 @@ import {
   panes,
   props,
   run,
+  shared,
+  spaces,
   theme,
 } from "herdr";
 
 const RESIZE_PX = 40;
+const WHICH_KEY_DELAY_MS = 1000;
+const SHARED_DISABLED_KEY = "auto-files.disabledSpaces";
 
 const MODIFIER_KEYS = new Set([
   "shift",
@@ -31,52 +35,64 @@ const MODIFIER_KEYS = new Set([
   "meta",
 ]);
 
-const PREFIX_GROUPS = [
-  {
-    title: "Tabs",
-    items: [
-      ["c", "New tab"],
-      ["T", "Rename tab"],
-      ["n / p", "Next / prev tab"],
-      ["1–9", "Switch tab"],
-      ["X", "Close tab"],
-    ],
-  },
-  {
-    title: "Panes",
-    items: [
-      ["h j k l", "Focus pane"],
-      ["Tab / S-Tab", "Cycle pane"],
-      ["v / -", "Split right / down"],
-      ["P", "Rename pane"],
-      ["z", "Zoom pane"],
-      ["r", "Resize mode"],
-      ["x", "Close pane"],
-    ],
-  },
-  {
-    title: "Spaces",
-    items: [
-      ["w / g", "Picker / go to"],
-      ["N", "New space"],
-      ["G", "New worktree"],
-      ["W", "Rename space"],
-      ["D", "Close space"],
-      ["b", "Toggle sidebar"],
-    ],
-  },
-  {
-    title: "Herdr",
-    items: [
-      ["?", "App help"],
-      ["s", "Settings"],
-      ["R", "Restart window"],
-      ["q", "Close window"],
-      ["^Space", "Send prefix"],
-      ["Esc", "Cancel"],
-    ],
-  },
-];
+function isAutoFilesEnabled(spaceId) {
+  if (!spaceId) return true;
+  const disabled = shared(SHARED_DISABLED_KEY);
+  if (!disabled || typeof disabled !== "object") return true;
+  return disabled[spaceId] !== true;
+}
+
+function buildPrefixGroups(autoFilesOn) {
+  return [
+    {
+      title: "Tabs",
+      items: [
+        ["c", "New tab"],
+        ["T", "Rename tab"],
+        ["n / p", "Next / prev tab"],
+        ["1–9", "Switch tab"],
+        ["X", "Close tab"],
+      ],
+    },
+    {
+      title: "Panes",
+      items: [
+        ["h j k l", "Focus pane"],
+        ["Tab / S-Tab", "Cycle pane"],
+        ["v / -", "Split right / down"],
+        ["P", "Rename pane"],
+        ["z", "Zoom pane"],
+        ["r", "Resize mode"],
+        ["x", "Close pane"],
+      ],
+    },
+    {
+      title: "Spaces",
+      items: [
+        ["w", "Picker"],
+        ["g", "Lazygit"],
+        ["f", `Auto-files (${autoFilesOn ? "on" : "off"})`],
+        ["N", "New space"],
+        ["G", "New worktree"],
+        ["W", "Rename space"],
+        ["D", "Close space"],
+        ["b", "Toggle sidebar"],
+      ],
+    },
+    {
+      title: "Herdr",
+      items: [
+        [".", "Voice dictate"],
+        ["?", "App help"],
+        ["s", "Settings"],
+        ["R", "Restart window"],
+        ["q", "Close window"],
+        ["^Space", "Send prefix"],
+        ["Esc", "Cancel"],
+      ],
+    },
+  ];
+}
 
 const RESIZE_ITEMS = [
   ["h / ←", "Border left"],
@@ -90,14 +106,23 @@ export default class CliPrefix extends View {
   init(_props, cx) {
     const f = focused();
     this.mode = "prefix";
+    this.visible = false;
+    this.closed = false;
     this.sourceTerminal = f?.terminal ?? null;
     this.sourceSpace = f?.space ?? null;
     this.sourceTab = f?.tab ?? null;
+    this.sourcePane = f?.pane ?? null;
     this.sourceCwd = f?.cwd ?? null;
     this.handle = cx.focus_handle();
     this.handle.focus();
 
     if (checking()) return;
+    cx.timer.after(WHICH_KEY_DELAY_MS, (tcx) => {
+      if (!this.closed && !this.visible) {
+        this.visible = true;
+        tcx.notify();
+      }
+    });
     cx.spawn(async () => {
       for (;;) {
         const cmd = await nextCommand();
@@ -110,13 +135,29 @@ export default class CliPrefix extends View {
   }
 
   close() {
+    this.closed = true;
     closeOverlay(props().overlay);
+  }
+
+  openVoiceDictate() {
+    this.close();
+    run("mod.open", { name: "voice-stt" });
   }
 
   sendPrefix() {
     const terminal = this.sourceTerminal ?? focused()?.terminal ?? null;
     this.close();
     run("terminal.send_key", terminal ? { keys: "ctrl-space", terminal } : { keys: "ctrl-space" });
+  }
+
+  toggleAutoFiles() {
+    this.close();
+    run("auto-files.toggle");
+  }
+
+  openLazygit() {
+    this.close();
+    run("auto-files.lazygit");
   }
 
   cyclePane(delta) {
@@ -184,6 +225,10 @@ export default class CliPrefix extends View {
     const ch = e.key_char ?? "";
 
     // Special/shifted punctuation
+    if ((k === "." && !shift) || ch === ".") {
+      this.openVoiceDictate();
+      return true;
+    }
     if (ch === "?" || (k === "/" && shift)) {
       this.close();
       run("app.help");
@@ -268,9 +313,14 @@ export default class CliPrefix extends View {
         run("window.close");
         return true;
       case "w":
-      case "g":
         this.close();
         run("mod.open", { name: "picker" });
+        return true;
+      case "g":
+        this.openLazygit();
+        return true;
+      case "f":
+        this.toggleAutoFiles();
         return true;
       case "c":
         this.close();
@@ -318,6 +368,7 @@ export default class CliPrefix extends View {
         return true;
       case "r":
         this.mode = "resize";
+        this.visible = true;
         cx.notify();
         return true;
       case "b":
@@ -342,6 +393,25 @@ export default class CliPrefix extends View {
   render() {
     const t = theme();
     const isResize = this.mode === "resize";
+
+    if (!this.visible) {
+      return div()
+        .id("cli-prefix")
+        .track_focus(this.handle)
+        .w(1)
+        .h(1)
+        .on_key_down((e, cx) => {
+          const handled = isResize ? this.handleResizeKey(e) : this.handlePrefixKey(e, cx);
+          if (handled) cx.stop_propagation();
+        });
+    }
+
+    const activeSpace =
+      this.sourceSpace ??
+      focused()?.space ??
+      spaces().find((s) => s.active)?.id ??
+      null;
+    const prefixGroups = buildPrefixGroups(isAutoFilesEnabled(activeSpace));
 
     const header = h_flex()
       .items_center()
@@ -371,6 +441,7 @@ export default class CliPrefix extends View {
       : h_flex()
           .flex_1()
           .min_h(0)
+          .items_start()
           .gap(16)
           .pt(4)
           .child(
@@ -378,7 +449,7 @@ export default class CliPrefix extends View {
               .flex_1()
               .gap(10)
               .children(
-                PREFIX_GROUPS.slice(0, 2).map((g) =>
+                prefixGroups.slice(0, 2).map((g) =>
                   v_flex()
                     .gap(4)
                     .child(div().text_size(11).text_color(t.dim).child(g.title))
@@ -391,7 +462,7 @@ export default class CliPrefix extends View {
               .flex_1()
               .gap(10)
               .children(
-                PREFIX_GROUPS.slice(2).map((g) =>
+                prefixGroups.slice(2).map((g) =>
                   v_flex()
                     .gap(4)
                     .child(div().text_size(11).text_color(t.dim).child(g.title))
@@ -418,6 +489,9 @@ export default class CliPrefix extends View {
       .size_full()
       .p(14)
       .gap(8)
+      .rounded(10)
+      .border_1()
+      .border_color(t.border)
       .bg(t.popover)
       .text_size(12)
       .on_key_down((e, cx) => {

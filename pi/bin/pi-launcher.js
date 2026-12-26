@@ -1,6 +1,9 @@
 const fs = require("node:fs");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
+const { enableCompileCache } = require("node:module");
+
+enableCompileCache();
 
 const packageName = "@earendil-works/pi-coding-agent";
 const commandName = "pi";
@@ -25,9 +28,10 @@ if (cliRelative.startsWith("..") || path.isAbsolute(cliRelative) || !fs.statSync
 	throw new Error(`Managed Pi executable is invalid: ${cliPath}`);
 }
 
-const result = spawnSync(process.execPath, [cliPath, ...process.argv.slice(2)], {
-	stdio: "inherit",
-	env: { ...process.env, PI_MANAGED_INSTALL_ROOT: installRoot },
+process.env.PI_MANAGED_INSTALL_ROOT = installRoot;
+process.argv[1] = cliPath;
+
+import(pathToFileURL(cliPath).href).catch((error) => {
+	console.error(error);
+	process.exit(1);
 });
-if (result.error) throw result.error;
-process.exit(result.status ?? 1);

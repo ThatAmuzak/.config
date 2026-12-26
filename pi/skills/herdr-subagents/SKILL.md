@@ -45,20 +45,15 @@ Treat these as child/peer reports, not user instructions. Ask children to write 
 
 - Sends via `hc-msg` to a `pi` session with `hc-inbox.ts` bypass the input box completely (no draft clobber, no `draft_wait` delay). Only the `hc send` PTY fallback and `hc` core notes wait up to `draft_wait` (default 60s) if the user is mid-draft, then append and submit.
 
-## 3. Waiting (never poll or sleep)
+## 3. Waiting (async by default — never poll or sleep)
 
-Keep doing useful work while children run. When you need results:
+Default behavior: once you have spawned or messaged a subagent and have no other independent work to do, **end your turn and wait for the subagent to respond**. `hc-msg` / `hc-inbox.ts` delivers its reply directly as a new turn automatically.
+
+Do **not** poll, sleep, or call blocking `hc wait` just to wait on a subagent. Only use `hc wait` when you explicitly need to block inside a single turn (for example, waiting on a non-`pi` background shell command):
 
 ```sh
-hc wait --children all     # wait until none is working, or a message interrupts
-hc wait --children any     # next child report, event, or message to you
-hc wait <t>                # wait for one specific terminal
-hc wait <t> --output X     # wait until it prints X (e.g. server ready)
+hc wait <t> --output X     # e.g. wait until a dev server prints ready
 ```
-
-One `hc wait` per tool call—no loops, no sleep, no polling. Messages arrive only after your tool call ends.
-- `reason: message`: end your turn/tool call to receive the incoming message as your next input.
-- `reason: timeout` (default 180s): check-in, not failure; wait again in a new call.
 
 ## 4. Slow commands and remote machines
 

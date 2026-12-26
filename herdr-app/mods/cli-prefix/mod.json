@@ -3,9 +3,10 @@
   "title": "Prefix",
   "overlay": {
     "kind": "popup",
+    "frame": "none",
     "at": "top",
     "offset": 64,
     "width": 520,
-    "height": 420
+    "height": 500
   }
 }
