@@ -121,6 +121,7 @@ style = "bg:surface fg:red bold"
 format = "[\\($state( $progress_current/$progress_total)\\) ]($style)"
 
 [git_status]
+use_git_executable = true
 style = "bg:surface fg:fg"
 conflicted = "=${count}"
 ahead = "⇡${count}"

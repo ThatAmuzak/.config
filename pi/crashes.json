@@ -1,0 +1,12 @@
+[
+  {
+    "timestamp": "2026-12-26T19:13:01.013Z",
+    "version": "1.12.0",
+    "kind": "uncaught_exception",
+    "message": "Rendered line 51505 exceeds terminal width (3 > 2).\n\nThis is likely caused by a custom TUI component not truncating its output.\nUse visibleWidth() to measure and truncateToWidth() to truncate lines.\n\nDebug log written to: C:\\Users\\risha\\.config\\pi\\pi-tui-crash.log",
+    "stack": "Error: Rendered line 51505 exceeds terminal width (3 > 2).\n\nThis is likely caused by a custom TUI component not truncating its output.\nUse visibleWidth() to measure and truncateToWidth() to truncate lines.\n\nDebug log written to: C:\\Users\\risha\\.config\\pi\\pi-tui-crash.log\n    at TuiMainScreen.doRender (file:///C:/Users/risha/.config/pi/install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/chunks/chunk-HXHRNNYN.js:124:10)\n    at TuiMainScreen.renderFrame (file:///C:/Users/risha/.config/pi/install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/chunks/chunk-HXHRNNYN.js:71:49438)\n    at Timeout._onTimeout (file:///C:/Users/risha/.config/pi/install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/chunks/chunk-HXHRNNYN.js:71:50654)\n    at listOnTimeout (node:internal/timers:685:17)\n    at process.processTimers (node:internal/timers:618:7)",
+    "sessionFile": "C:\\Users\\risha\\.config\\pi\\sessions\\--C--Users-risha-Notes-Brain-Projects-tooling-herdr--\\2026-12-26T19-07-18-227Z_01a2b3c0-0f51-7737-89d8-d1773e8f64eb.jsonl",
+    "cwd": "C:\\Users\\risha\\Notes\\Brain\\Projects\\tooling\\herdr",
+    "notified": true
+  }
+]

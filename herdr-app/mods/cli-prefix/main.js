@@ -1,22 +1,98 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
+  appHome,
   checking,
   closeOverlay,
   focused,
   nextCommand,
+  notify,
   openOverlay,
   panes,
   props,
+  readTextFile,
   run,
+  setShared,
   shared,
   spaces,
   theme,
+  writeTextFile,
 } from "herdr";
 
 const RESIZE_PX = 40;
 const WHICH_KEY_DELAY_MS = 1000;
 const SHARED_DISABLED_KEY = "auto-files.disabledSpaces";
+const SHARED_FLIPS_KEY = "unified-agent.flips";
+const SHARED_SESSIONS_KEY = "unified-agent.sessions";
+const SHARED_PANES_KEY = "unified-agent.panes";
+const SHARED_UNIFIED_UI_ENABLED_KEY = "unified-agent.shimEnabled";
+
+function unifiedUiFlagPath() {
+  return `${normSlashes(appHome())}/data/agent-daemon/unified-ui-enabled.json`;
+}
+
+function parseUnifiedUiEnabled(raw) {
+  if (!raw) return true;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.enabled === "boolean") return parsed.enabled;
+  } catch {
+    // Default to enabled when the persisted file is unreadable or malformed.
+  }
+  return true;
+}
+
+function getCachedUnifiedUiEnabled() {
+  const val = shared(SHARED_UNIFIED_UI_ENABLED_KEY);
+  return typeof val === "boolean" ? val : true;
+}
+
+function normSlashes(p) {
+  return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+function getFlipsMap() {
+  const raw = shared(SHARED_FLIPS_KEY);
+  return raw && typeof raw === "object" ? { ...raw } : {};
+}
+
+function findFlipForPane(paneId, terminalId) {
+  const flips = getFlipsMap();
+  if (paneId) {
+    for (const rec of Object.values(flips)) {
+      if (rec && typeof rec === "object" && rec.paneId === paneId) return rec;
+    }
+  }
+  if (terminalId && flips[terminalId] && typeof flips[terminalId] === "object") {
+    return flips[terminalId];
+  }
+  return null;
+}
+
+function deleteSharedEntry(key, entryKey) {
+  if (!entryKey) return;
+  const raw = shared(key);
+  if (!raw || typeof raw !== "object" || !(entryKey in raw)) return;
+  const next = { ...raw };
+  delete next[entryKey];
+  setShared(key, next);
+}
+
+async function killDaemonSession(sessionId) {
+  if (!sessionId) return;
+  try {
+    const stateRaw = await readTextFile(`${normSlashes(appHome())}/data/agent-daemon/state.json`);
+    if (!stateRaw) return;
+    const state = JSON.parse(stateRaw);
+    if (!state?.httpUrl || !state?.token) return;
+    await fetch(`${state.httpUrl}/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${state.token}` },
+    });
+  } catch {
+    // Best-effort cleanup when closing a pane.
+  }
+}
 
 const MODIFIER_KEYS = new Set([
   "shift",
@@ -42,7 +118,7 @@ function isAutoFilesEnabled(spaceId) {
   return disabled[spaceId] !== true;
 }
 
-function buildPrefixGroups(autoFilesOn) {
+function buildPrefixGroups(autoFilesOn, unifiedUiOn) {
   return [
     {
       title: "Tabs",
@@ -85,6 +161,7 @@ function buildPrefixGroups(autoFilesOn) {
         [".", "Voice dictate"],
         ["?", "App help"],
         ["s", "Settings"],
+        ["u", `Unified UI [${unifiedUiOn ? "ON" : "OFF"}]`],
         ["R", "Restart window"],
         ["q", "Close window"],
         ["^Space", "Send prefix"],
@@ -113,10 +190,25 @@ export default class CliPrefix extends View {
     this.sourceTab = f?.tab ?? null;
     this.sourcePane = f?.pane ?? null;
     this.sourceCwd = f?.cwd ?? null;
+    this.flipping = false;
+    this.unifiedUiEnabled = getCachedUnifiedUiEnabled();
     this.handle = cx.focus_handle();
     this.handle.focus();
 
     if (checking()) return;
+    cx.spawn(async (scx) => {
+      try {
+        const raw = await readTextFile(unifiedUiFlagPath());
+        const enabled = parseUnifiedUiEnabled(raw);
+        if (enabled !== this.unifiedUiEnabled || shared(SHARED_UNIFIED_UI_ENABLED_KEY) !== enabled) {
+          this.unifiedUiEnabled = enabled;
+          setShared(SHARED_UNIFIED_UI_ENABLED_KEY, enabled);
+          if (!this.closed) scx.notify();
+        }
+      } catch {
+        // Keep cached/default state if reading the flag file fails.
+      }
+    });
     cx.timer.after(WHICH_KEY_DELAY_MS, (tcx) => {
       if (!this.closed && !this.visible) {
         this.visible = true;
@@ -158,6 +250,72 @@ export default class CliPrefix extends View {
   openLazygit() {
     this.close();
     run("auto-files.lazygit");
+  }
+
+  async toggleUnifiedUi() {
+    if (this.flipping) return;
+    this.flipping = true;
+    this.visible = false;
+    const flagPath = unifiedUiFlagPath();
+    try {
+      const currentRaw = await readTextFile(flagPath);
+      const currentEnabled = currentRaw === null ? this.unifiedUiEnabled : parseUnifiedUiEnabled(currentRaw);
+      const nextEnabled = !currentEnabled;
+      await writeTextFile(flagPath, `${JSON.stringify({ enabled: nextEnabled }, null, 2)}\n`, currentRaw);
+      this.unifiedUiEnabled = nextEnabled;
+      setShared(SHARED_UNIFIED_UI_ENABLED_KEY, nextEnabled);
+      notify({
+        title: nextEnabled ? "Unified UI enabled" : "Unified UI disabled",
+        level: "info",
+        timeout: 1800,
+      });
+    } catch (err) {
+      notify({
+        title: "Failed to toggle Unified UI",
+        body: String(err?.message ?? err),
+        level: "error",
+        timeout: 3000,
+      });
+    } finally {
+      this.flipping = false;
+      this.close();
+    }
+  }
+
+  async closePaneWithCleanup() {
+    if (this.flipping) return;
+    const f = focused();
+    const paneId = this.sourcePane ?? f?.pane ?? null;
+    const termId = this.sourceTerminal ?? f?.terminal ?? null;
+    const rec = findFlipForPane(paneId, termId);
+
+    if (!rec) {
+      this.close();
+      run("pane.close");
+      return;
+    }
+
+    this.flipping = true;
+    this.visible = false;
+    try {
+      const flips = getFlipsMap();
+      flips[rec.terminalId] = { ...rec, transition: "closing", transitionAt: Date.now() };
+      setShared(SHARED_FLIPS_KEY, flips);
+
+      if (rec.sessionId) {
+        await killDaemonSession(rec.sessionId);
+      }
+      if (rec.mode === "agent" && rec.terminalId) {
+        run("terminal.kill", { terminal: rec.terminalId });
+      }
+      deleteSharedEntry(SHARED_FLIPS_KEY, rec.terminalId);
+      deleteSharedEntry(SHARED_SESSIONS_KEY, paneId);
+      deleteSharedEntry(SHARED_PANES_KEY, paneId);
+    } finally {
+      this.flipping = false;
+      this.close();
+      run("pane.close", paneId ? { pane: paneId } : undefined);
+    }
   }
 
   cyclePane(delta) {
@@ -308,6 +466,9 @@ export default class CliPrefix extends View {
         this.close();
         run("app.settings");
         return true;
+      case "u":
+        void this.toggleUnifiedUi();
+        return true;
       case "q":
         this.close();
         run("window.close");
@@ -359,8 +520,7 @@ export default class CliPrefix extends View {
         run("pane.split", { direction: "right" });
         return true;
       case "x":
-        this.close();
-        run("pane.close");
+        void this.closePaneWithCleanup();
         return true;
       case "z":
         this.close();
@@ -371,10 +531,13 @@ export default class CliPrefix extends View {
         this.visible = true;
         cx.notify();
         return true;
-      case "b":
+      case "b": {
+        const targetPane = focused()?.pane;
         this.close();
         run("layout.toggle", { id: "sidebar" });
+        if (targetPane) run("pane.focus", { pane: targetPane });
         return true;
+      }
       default:
         this.close();
         return true;
@@ -406,12 +569,16 @@ export default class CliPrefix extends View {
         });
     }
 
+    const f = focused();
     const activeSpace =
       this.sourceSpace ??
-      focused()?.space ??
+      f?.space ??
       spaces().find((s) => s.active)?.id ??
       null;
-    const prefixGroups = buildPrefixGroups(isAutoFilesEnabled(activeSpace));
+    const prefixGroups = buildPrefixGroups(
+      isAutoFilesEnabled(activeSpace),
+      this.unifiedUiEnabled,
+    );
 
     const header = h_flex()
       .items_center()

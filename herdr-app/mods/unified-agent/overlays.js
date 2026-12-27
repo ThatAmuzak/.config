@@ -1,0 +1,852 @@
+import { div } from "gpui-kit";
+import { h_flex, v_flex, Input, Textarea } from "gpui-base";
+import {
+  formatContextWindowShort,
+  formatRelativeAge,
+  normalizeApprovalMode,
+  normalizeApprovalOptions,
+  splitRelPath,
+} from "./pickers.js";
+
+const MAX_VISIBLE_PICKER_ROWS = 8;
+
+function kindBadgeLabel(req) {
+  switch (req?.method) {
+    case "request_permission":
+      return "PERMISSION";
+    case "confirm":
+      return "CONFIRM";
+    case "select":
+      return "SELECT";
+    case "input":
+      return "INPUT";
+    case "editor":
+      return "EDITOR";
+    case "elicitation":
+      return "QUESTION";
+    default:
+      return "ACTION";
+  }
+}
+
+function optionTone(kind, selected, t) {
+  const isAllow = typeof kind === "string" && kind.startsWith("allow");
+  const isReject = typeof kind === "string" && kind.startsWith("reject");
+  if (selected) {
+    if (isAllow) return { bg: t.ansi2 + "28", border: t.ansi2 + "88", fg: t.ansi2 };
+    if (isReject) return { bg: t.ansi1 + "28", border: t.ansi1 + "88", fg: t.ansi1 };
+    return { bg: t.accent + "24", border: t.accent + "88", fg: t.accent };
+  }
+  if (isAllow) return { bg: t.ansi2 + "10", border: t.ansi2 + "33", fg: t.foreground };
+  if (isReject) return { bg: t.ansi1 + "10", border: t.ansi1 + "33", fg: t.foreground };
+  return { bg: t.surface, border: t.border, fg: t.foreground };
+}
+
+export function renderApprovalCard(req, state, t, opts = {}) {
+  if (!req) return null;
+  const {
+    pendingCount = 1,
+    selectedIndex = 0,
+    approvalInput,
+    approvalEditor,
+    fontSize = 13,
+    monoFamily = "FiraCode Nerd Font",
+    onSelectOption,
+    onSubmitText,
+    onCancel,
+    onFocusCard,
+  } = opts;
+
+  const mode = normalizeApprovalMode(req);
+  const options = mode === "choice" ? normalizeApprovalOptions(req) : [];
+  const badge = kindBadgeLabel(req);
+  const badgeColor = req.method === "request_permission" || req.method === "confirm" ? t.ansi3 : t.accent;
+  const title = req.title || (mode === "choice" ? "Approval required" : "Input requested");
+  const message = req.message ? String(req.message).trim() : "";
+
+  return div()
+    .flex_none()
+    .px(16)
+    .pt(6)
+    .child(
+      v_flex()
+        .id("ua-approval-card")
+        .w_full()
+        .p(10)
+        .gap(8)
+        .rounded(9)
+        .bg(t.popover)
+        .border_1()
+        .border_color(badgeColor + "77")
+        .on_mouse_down("left", (_e, cx) => {
+          cx.stop_propagation();
+          onFocusCard?.(cx);
+        })
+        .child(
+          h_flex()
+            .w_full()
+            .gap(8)
+            .items_center()
+            .child(
+              div()
+                .flex_none()
+                .px(6)
+                .h(17)
+                .flex()
+                .items_center()
+                .rounded(4)
+                .bg(badgeColor + "22")
+                .border_1()
+                .border_color(badgeColor + "55")
+                .text_size(9.5)
+                .font_semibold()
+                .text_color(badgeColor)
+                .child(badge)
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(fontSize - 0.5)
+                .font_semibold()
+                .text_color(t.foreground)
+                .child(title)
+            )
+            .when(pendingCount > 1, (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .px(5)
+                  .h(17)
+                  .flex()
+                  .items_center()
+                  .rounded(4)
+                  .bg(t.raised)
+                  .text_size(10)
+                  .text_color(t.muted)
+                  .child(`+${pendingCount - 1} more`)
+              )
+            )
+            .child(
+              div()
+                .id("ua-approval-esc")
+                .tab_stop(false)
+                .flex_none()
+                .px(5)
+                .h(17)
+                .flex()
+                .items_center()
+                .rounded(4)
+                .text_size(10)
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((st) => st.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  onCancel?.(cx);
+                })
+                .child("Esc")
+            )
+        )
+        .when(Boolean(message), (el) =>
+          el.child(
+            div()
+              .w_full()
+              .max_h(110)
+              .overflow_y_scroll()
+              .px(8)
+              .py(6)
+              .rounded(6)
+              .bg(t.surface)
+              .border_1()
+              .border_color(t.border)
+              .whitespace_normal()
+              .font_family(monoFamily)
+              .text_size(Math.max(10.5, fontSize - 2))
+              .text_color(t.muted)
+              .child(message)
+          )
+        )
+        .when(mode === "choice", (el) =>
+          el.child(
+            v_flex()
+              .w_full()
+              .gap(4)
+              .children(
+                options.map((opt, idx) => {
+                  const selected = idx === selectedIndex;
+                  const tone = optionTone(opt.kind, selected, t);
+                  return h_flex()
+                    .id(`ua-approval-opt-${idx}`)
+                    .tab_stop(false)
+                    .w_full()
+                    .min_h(28)
+                    .px(9)
+                    .py(4)
+                    .gap(8)
+                    .items_center()
+                    .rounded(6)
+                    .bg(tone.bg)
+                    .border_1()
+                    .border_color(tone.border)
+                    .cursor_pointer()
+                    .hover((st) => st.bg(t.hover))
+                    .on_click((_e, cx) => {
+                      cx.stop_propagation();
+                      onSelectOption?.(opt, idx, cx);
+                    })
+                    .child(
+                      div()
+                        .flex_none()
+                        .w(18)
+                        .h(18)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(4)
+                        .bg(selected ? badgeColor + "33" : t.raised)
+                        .text_size(10.5)
+                        .font_semibold()
+                        .text_color(selected ? badgeColor : t.dim)
+                        .child(idx < 9 ? String(idx + 1) : "·")
+                    )
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .truncate()
+                        .text_size(fontSize - 0.5)
+                        .font_medium()
+                        .text_color(tone.fg)
+                        .child(opt.label)
+                    )
+                    .when(selected, (el2) =>
+                      el2.child(
+                        div()
+                          .flex_none()
+                          .text_size(10)
+                          .text_color(t.dim)
+                          .child("↵")
+                      )
+                    );
+                })
+              )
+          )
+        )
+        .when(mode === "input" && Boolean(approvalInput), (el) =>
+          el.child(
+            h_flex()
+              .w_full()
+              .gap(8)
+              .items_center()
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .px(8)
+                  .py(5)
+                  .rounded(6)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.accent + "88")
+                  .child(
+                    Input.new(approvalInput)
+                      .w_full()
+                      .text_size(fontSize - 0.5)
+                      .text_color(t.foreground)
+                  )
+              )
+              .child(
+                div()
+                  .id("ua-approval-submit")
+                  .tab_stop(false)
+                  .flex_none()
+                  .h(28)
+                  .px(10)
+                  .flex()
+                  .items_center()
+                  .rounded(6)
+                  .bg(t.solid)
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.solid_foreground)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    onSubmitText?.(cx);
+                  })
+                  .child("Submit")
+              )
+              .child(
+                div()
+                  .id("ua-approval-cancel")
+                  .tab_stop(false)
+                  .flex_none()
+                  .h(28)
+                  .px(9)
+                  .flex()
+                  .items_center()
+                  .rounded(6)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .cursor_pointer()
+                  .hover((st) => st.bg(t.hover))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    onCancel?.(cx);
+                  })
+                  .child("Cancel")
+              )
+          )
+        )
+        .when(mode === "editor" && Boolean(approvalEditor), (el) =>
+          el.child(
+            v_flex()
+              .w_full()
+              .gap(6)
+              .child(
+                div()
+                  .w_full()
+                  .px(8)
+                  .py(6)
+                  .rounded(6)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.accent + "88")
+                  .child(
+                    Textarea.new(approvalEditor)
+                      .w_full()
+                      .text_size(fontSize - 0.5)
+                      .text_color(t.foreground)
+                  )
+              )
+              .child(
+                h_flex()
+                  .w_full()
+                  .justify_end()
+                  .gap(6)
+                  .child(
+                    div()
+                      .id("ua-approval-ed-cancel")
+                      .tab_stop(false)
+                      .h(26)
+                      .px(9)
+                      .flex()
+                      .items_center()
+                      .rounded(6)
+                      .bg(t.raised)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(11)
+                      .text_color(t.muted)
+                      .cursor_pointer()
+                      .on_click((_e, cx) => {
+                        cx.stop_propagation();
+                        onCancel?.(cx);
+                      })
+                      .child("Cancel")
+                  )
+                  .child(
+                    div()
+                      .id("ua-approval-ed-submit")
+                      .tab_stop(false)
+                      .h(26)
+                      .px(10)
+                      .flex()
+                      .items_center()
+                      .rounded(6)
+                      .bg(t.solid)
+                      .text_size(11)
+                      .font_medium()
+                      .text_color(t.solid_foreground)
+                      .cursor_pointer()
+                      .on_click((_e, cx) => {
+                        cx.stop_propagation();
+                        onSubmitText?.(cx);
+                      })
+                      .child("Submit")
+                  )
+              )
+          )
+        )
+        .child(
+          div()
+            .text_size(10)
+            .text_color(t.dim)
+            .child(
+              mode === "choice"
+                ? "1–9 select · ↑/↓ move · Enter confirm · Esc cancel · click composer to keep typing"
+                : mode === "editor"
+                  ? "Ctrl+Enter submit · Esc cancel"
+                  : "Enter submit · Esc cancel"
+            )
+        )
+    );
+}
+
+function pickerMeta(kind) {
+  switch (kind) {
+    case "model-ref":
+      return {
+        title: "Insert model reference",
+        hint: "type to filter · ↑/↓ move · Enter insert · Esc cancel",
+        hasSearch: true,
+        emptyText: "No matching models",
+      };
+    case "model-switch":
+      return {
+        title: "Switch session model",
+        hint: "type to filter · ↑/↓ move · Enter switch · Esc cancel",
+        hasSearch: true,
+        emptyText: "No matching models",
+      };
+    case "resume":
+      return {
+        title: "Resume past conversation",
+        hint: "type to filter · ↑/↓ move · Enter resume · Esc cancel",
+        hasSearch: true,
+        emptyText: "No past conversations found for this directory",
+      };
+    case "command":
+      return {
+        title: "Commands & skills",
+        hint: "↑/↓ move · Enter/Tab choose · Esc close",
+        hasSearch: false,
+        emptyText: "No matching commands",
+      };
+    case "file":
+      return {
+        title: "Workspace files",
+        hint: "↑/↓ move · Enter/Tab insert · Esc close",
+        hasSearch: false,
+        emptyText: "No matching files",
+      };
+    case "path":
+      return {
+        title: "Path completion",
+        hint: "↑/↓ move · Enter/Tab complete · Esc close",
+        hasSearch: false,
+        emptyText: "No matching entries",
+      };
+    default:
+      return {
+        title: "Select",
+        hint: "↑/↓ move · Enter select · Esc cancel",
+        hasSearch: false,
+        emptyText: "No matches",
+      };
+  }
+}
+
+function renderPickerRow(picker, item, absoluteIdx, selected, t, opts) {
+  const { monoFamily, fontSize, activeModelRef, onPick } = opts;
+  const rowBase = h_flex()
+    .id(`ua-picker-row-${absoluteIdx}`)
+    .tab_stop(false)
+    .w_full()
+    .min_h(26)
+    .px(9)
+    .py(3)
+    .gap(8)
+    .items_center()
+    .rounded(5)
+    .bg(selected ? t.accent + "22" : t.popover)
+    .when(selected, (el) => el.border_l_2().border_color(t.accent))
+    .cursor_pointer()
+    .hover((st) => st.bg(selected ? t.accent + "2a" : t.hover))
+    .on_click((_e, cx) => {
+      cx.stop_propagation();
+      onPick?.(item, absoluteIdx, cx);
+    });
+
+  if (picker.kind === "model-ref" || picker.kind === "model-switch") {
+    const ref = item.ref || (item.provider ? `${item.provider}/${item.id}` : item.id);
+    const displayName = item.name && item.name !== item.id ? item.name : "";
+    const ctxText = formatContextWindowShort(item.contextWindow);
+    const isActive = picker.kind === "model-switch" && activeModelRef && ref === activeModelRef;
+    const harnessColor = item.harness === "agy" ? t.ansi5 : t.ansi4;
+    return rowBase
+      .child(
+        div()
+          .flex_none()
+          .w(10)
+          .text_size(11)
+          .text_color(selected ? t.accent : t.dim)
+          .child(isActive ? "●" : selected ? "▸" : " ")
+      )
+      .child(
+        div()
+          .flex_none()
+          .max_w(320)
+          .truncate()
+          .font_family(monoFamily)
+          .text_size(Math.max(11, fontSize - 1.5))
+          .font_medium()
+          .text_color(selected ? t.accent : t.foreground)
+          .child(ref)
+      )
+      .when(Boolean(displayName), (el) =>
+        el.child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(11)
+            .text_color(t.muted)
+            .child(displayName)
+        )
+      )
+      .when(!displayName, (el) => el.child(div().flex_1()))
+      .when(Boolean(ctxText), (el) =>
+        el.child(div().flex_none().text_size(10).text_color(t.dim).child(ctxText))
+      )
+      .when(Boolean(item.harness), (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .px(5)
+            .h(15)
+            .flex()
+            .items_center()
+            .rounded(4)
+            .bg(harnessColor + "1e")
+            .border_1()
+            .border_color(harnessColor + "44")
+            .text_size(9.5)
+            .font_semibold()
+            .text_color(harnessColor)
+            .child(item.harness)
+        )
+      );
+  }
+
+  if (picker.kind === "command") {
+    const srcColor =
+      item.source === "builtin"
+        ? t.ansi3
+        : item.source === "skill"
+          ? t.ansi6
+          : t.muted;
+    return rowBase
+      .child(
+        div()
+          .flex_none()
+          .font_family(monoFamily)
+          .text_size(Math.max(11, fontSize - 1.5))
+          .font_medium()
+          .text_color(selected ? t.accent : t.foreground)
+          .child(`/${item.name}`)
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(11)
+          .text_color(t.muted)
+          .child(item.description || "")
+      )
+      .child(
+        div()
+          .flex_none()
+          .px(5)
+          .h(15)
+          .flex()
+          .items_center()
+          .rounded(4)
+          .bg(srcColor + "1a")
+          .text_size(9.5)
+          .text_color(srcColor)
+          .child(item.source || "cmd")
+      );
+  }
+
+  if (picker.kind === "path") {
+    const label = item.display || `${item.name || ""}${item.isDir ? item.dirTrail || "/" : ""}`;
+    return rowBase
+      .child(
+        div()
+          .flex_none()
+          .text_size(10.5)
+          .text_color(selected ? t.accent : t.dim)
+          .child(selected ? "▸" : " ")
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .font_family(monoFamily)
+          .text_size(Math.max(11, fontSize - 1.5))
+          .font_medium()
+          .text_color(selected ? t.accent : item.isDir ? t.ansi4 : t.foreground)
+          .child(label)
+      )
+      .when(Boolean(item.isDir), (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .px(5)
+            .h(15)
+            .flex()
+            .items_center()
+            .rounded(4)
+            .bg(t.ansi4 + "1a")
+            .text_size(9.5)
+            .text_color(t.ansi4)
+            .child("dir")
+        )
+      );
+  }
+
+  if (picker.kind === "file") {
+    const { dir, name } = splitRelPath(item);
+    return rowBase
+      .child(
+        div()
+          .flex_none()
+          .text_size(10.5)
+          .text_color(selected ? t.accent : t.dim)
+          .child(selected ? "▸" : " ")
+      )
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(0)
+          .overflow_hidden()
+          .font_family(monoFamily)
+          .text_size(Math.max(11, fontSize - 1.5))
+          .when(Boolean(dir), (el) =>
+            el.child(div().flex_none().text_color(t.dim).child(dir))
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .font_medium()
+              .text_color(selected ? t.accent : t.foreground)
+              .child(name)
+          )
+      );
+  }
+
+  // resume picker
+  const age = formatRelativeAge(item.updatedAt);
+  const idTail = String(item.id || item.sessionId || "").slice(0, 8);
+  return rowBase
+    .child(
+      div()
+        .flex_none()
+        .text_size(10.5)
+        .text_color(selected ? t.accent : t.dim)
+        .child(selected ? "▸" : " ")
+    )
+    .child(
+      div()
+        .flex_1()
+        .min_w(0)
+        .truncate()
+        .text_size(fontSize - 1)
+        .font_medium()
+        .text_color(selected ? t.accent : t.foreground)
+        .child(item.title || idTail || "Conversation")
+    )
+    .when(Boolean(idTail), (el) =>
+      el.child(
+        div()
+          .flex_none()
+          .font_family(monoFamily)
+          .text_size(10)
+          .text_color(t.dim)
+          .child(idTail)
+      )
+    )
+    .when(Boolean(age), (el) =>
+      el.child(div().flex_none().text_size(10.5).text_color(t.muted).child(age))
+    );
+}
+
+export function renderInlinePicker(picker, t, opts = {}) {
+  if (!picker) return null;
+  const {
+    pickerInput,
+    fontSize = 13,
+    monoFamily = "FiraCode Nerd Font",
+    activeModelRef = "",
+    onPick,
+    onClose,
+    onPickerAction,
+  } = opts;
+
+  const meta = pickerMeta(picker.kind);
+  const filtered = Array.isArray(picker.filtered) ? picker.filtered : [];
+  const total = filtered.length;
+  const selectedIdx = total > 0 ? Math.max(0, Math.min(picker.selectedIndex || 0, total - 1)) : 0;
+  const start = Math.max(
+    0,
+    Math.min(selectedIdx - Math.floor(MAX_VISIBLE_PICKER_ROWS / 2), total - MAX_VISIBLE_PICKER_ROWS)
+  );
+  const end = Math.min(start + MAX_VISIBLE_PICKER_ROWS, total);
+  const visible = filtered.slice(start, end);
+
+  return div()
+    .flex_none()
+    .px(16)
+    .pt(6)
+    .child(
+      v_flex()
+        .id("ua-inline-picker")
+        .w_full()
+        .p(8)
+        .gap(6)
+        .rounded(9)
+        .bg(t.popover)
+        .border_1()
+        .border_color(t.accent + "66")
+        .child(
+          h_flex()
+            .w_full()
+            .gap(8)
+            .items_center()
+            .child(
+              div()
+                .flex_none()
+                .text_size(11)
+                .font_semibold()
+                .text_color(t.foreground)
+                .child(picker.title || meta.title)
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(10)
+                .text_color(t.dim)
+                .child(meta.hint)
+            )
+            .when(total > MAX_VISIBLE_PICKER_ROWS, (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .text_size(10)
+                  .text_color(t.dim)
+                  .child(`${selectedIdx + 1}/${total}`)
+              )
+            )
+            .child(
+              div()
+                .id("ua-picker-close")
+                .tab_stop(false)
+                .flex_none()
+                .px(5)
+                .h(16)
+                .flex()
+                .items_center()
+                .rounded(4)
+                .text_size(10)
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((st) => st.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  onClose?.(cx);
+                })
+                .child("Esc")
+            )
+        )
+        .when(meta.hasSearch && Boolean(pickerInput), (el) =>
+          el.child(
+            h_flex()
+              .w_full()
+              .px(8)
+              .py(4)
+              .gap(6)
+              .items_center()
+              .rounded(6)
+              .bg(t.surface)
+              .border_1()
+              .border_color(t.accent + "88")
+              .child(div().flex_none().text_size(12).text_color(t.accent).child(">"))
+              .child(
+                div()
+                  .id("ua-picker-input-wrap")
+                  .flex_1()
+                  .min_w(0)
+                  .key_context("UnifiedAgentPicker")
+                  .when(Boolean(onPickerAction), (el) =>
+                    el
+                      .on_action("ua.picker_up", (_e, cx) => onPickerAction("up", cx))
+                      .on_action("ua.picker_down", (_e, cx) => onPickerAction("down", cx))
+                      .on_action("ua.picker_enter", (_e, cx) => onPickerAction("enter", cx))
+                      .on_action("ua.picker_escape", (_e, cx) => onPickerAction("escape", cx))
+                      .on_action("ua.tab", (_e, cx) => onPickerAction("tab", cx))
+                      .on_action("ua.cycle_effort", (_e, cx) => onPickerAction("cycle_effort", cx))
+                  )
+                  .child(
+                    Input.new(pickerInput)
+                      .w_full()
+                      .text_size(fontSize - 1)
+                      .text_color(t.foreground)
+                  )
+              )
+          )
+        )
+        .when(picker.loading, (el) =>
+          el.child(
+            div()
+              .px(8)
+              .py(6)
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child("Loading…")
+          )
+        )
+        .when(!picker.loading && Boolean(picker.error), (el) =>
+          el.child(
+            div()
+              .px(8)
+              .py(6)
+              .text_size(11.5)
+              .text_color(t.ansi1)
+              .child(picker.error)
+          )
+        )
+        .when(!picker.loading && !picker.error && total === 0, (el) =>
+          el.child(
+            div()
+              .px(8)
+              .py(6)
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(meta.emptyText)
+          )
+        )
+        .when(!picker.loading && !picker.error && total > 0, (el) =>
+          el.child(
+            v_flex()
+              .w_full()
+              .gap(2)
+              .children(
+                visible.map((item, offsetIdx) => {
+                  const absoluteIdx = start + offsetIdx;
+                  return renderPickerRow(
+                    picker,
+                    item,
+                    absoluteIdx,
+                    absoluteIdx === selectedIdx,
+                    t,
+                    { monoFamily, fontSize, activeModelRef, onPick }
+                  );
+                })
+              )
+          )
+        )
+    );
+}

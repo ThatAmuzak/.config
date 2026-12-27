@@ -28,6 +28,6 @@ In order:
 
 ### 4. Propose the session
 
-One concrete proposal: which ticket to work, what the first concrete step is, and any NO-GO-style precondition the ticket needs (see the `pre-flight` skill if the user wants that checked first). If several tickets are plausible, present the top 2 with a one-line recommendation each.
+One concrete proposal: which ticket to work, what the first concrete step is, and any NO-GO-style precondition the ticket needs. If several tickets are plausible, present the top 2 with a one-line recommendation each.
 
 Do not start executing the proposal — state it and let the user pick.

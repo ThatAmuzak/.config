@@ -14,7 +14,7 @@ function usage() {
 
 const args = process.argv.slice(2);
 let deliverAs = "followUp";
-let from = process.env.HC_TERMINAL_ID || "";
+let from = process.env.HC_TERMINAL_ID || process.env.AGENT_SESSION_ID || "";
 let asJson = false;
 const positional = [];
 
@@ -58,14 +58,60 @@ if (positional.length < 2) usage();
 const target = positional[0];
 const text = positional.slice(1).join(" ");
 
-const piDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".config", "pi");
+const homeDir = os.homedir();
+const appHome = process.env.HERDR_APP_HOME?.trim() || path.join(homeDir, ".config", "herdr-app");
+const piDir = process.env.PI_CODING_AGENT_DIR || path.join(homeDir, ".config", "pi");
 const inboxDir = path.join(piDir, "herdr-agents", "inbox");
 
 function sanitizeId(raw) {
   return raw.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
+function isDaemonSessionId(ref) {
+  return typeof ref === "string" && /^sess_[a-zA-Z0-9_-]+$/.test(ref.trim());
+}
+
+function readDaemonState() {
+  const statePath = path.join(appHome, "data", "agent-daemon", "state.json");
+  try {
+    if (!fs.existsSync(statePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    return parsed?.httpUrl && parsed?.token ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (typeof timer.unref === "function") timer.unref();
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    const data = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchDaemonSessions(state, timeoutMs = 1500) {
+  if (!state) return null;
+  try {
+    const res = await fetchJsonWithTimeout(
+      `${state.httpUrl}/sessions`,
+      { headers: { Authorization: `Bearer ${state.token}` } },
+      timeoutMs
+    );
+    if (!res.ok || !Array.isArray(res.data?.sessions)) return null;
+    return res.data.sessions;
+  } catch {
+    return null;
+  }
+}
+
 function resolveTerminalInfo(ref) {
+  if (!ref || isDaemonSessionId(ref)) return null;
   const res = spawnSync("hc", ["get", ref, "--json"], {
     encoding: "utf8",
     windowsHide: true,
@@ -76,6 +122,101 @@ function resolveTerminalInfo(ref) {
   } catch {
     return null;
   }
+}
+
+function resolveSenderName(senderId, daemonSessions) {
+  if (!senderId) return null;
+  if (isDaemonSessionId(senderId)) {
+    const hit = daemonSessions?.find((s) => s?.id === senderId);
+    return hit?.sessionName || null;
+  }
+  const info = resolveTerminalInfo(senderId);
+  return info?.name || null;
+}
+
+function matchDaemonSessionByName(sessions, name) {
+  if (!Array.isArray(sessions) || !name) return null;
+  const candidates = sessions
+    .filter((s) => s && s.status !== "closed" && s.sessionName === name)
+    .sort((a, b) => {
+      const subDiff = Number(Boolean(b.isSubagent)) - Number(Boolean(a.isSubagent));
+      if (subDiff !== 0) return subDiff;
+      return (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
+    });
+  return candidates[0] || null;
+}
+
+async function deliverToDaemonSession(state, sessionId, daemonSessions) {
+  if (!state) {
+    const err = "Agent daemon is not running";
+    if (asJson) console.log(JSON.stringify({ ok: false, via: "daemon", sessionId, error: err }));
+    else console.error(err);
+    process.exit(1);
+  }
+
+  let sessions = daemonSessions;
+  if (!sessions && isDaemonSessionId(from)) {
+    sessions = await fetchDaemonSessions(state);
+  }
+  const fromName = resolveSenderName(from, sessions);
+
+  let res;
+  try {
+    res = await fetchJsonWithTimeout(
+      `${state.httpUrl}/sessions/${encodeURIComponent(sessionId)}/message`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${state.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from,
+          fromName,
+          text,
+          deliverAs,
+          ts: Date.now(),
+        }),
+      },
+      15000
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (asJson) console.log(JSON.stringify({ ok: false, via: "daemon", sessionId, error: msg }));
+    else console.error(`daemon delivery failed for ${sessionId}: ${msg}`);
+    process.exit(1);
+  }
+
+  if (res.ok && res.data?.ok) {
+    const method = res.data.data?.method || deliverAs;
+    const queued = Boolean(res.data.data?.queued);
+    if (asJson) {
+      console.log(
+        JSON.stringify({
+          ok: true,
+          via: "daemon",
+          sessionId,
+          address: sessionId,
+          deliverAs,
+          method,
+          ...(queued ? { queued: true } : {}),
+        })
+      );
+    } else {
+      console.log(
+        `sent via daemon to ${sessionId} (${deliverAs}${queued ? ", queued" : ""})`
+      );
+    }
+    process.exit(0);
+  }
+
+  const errMsg = res.data?.error || `HTTP ${res.status}`;
+  if (asJson) {
+    console.log(JSON.stringify({ ok: false, via: "daemon", sessionId, error: errMsg }));
+  } else {
+    console.error(`daemon delivery failed for ${sessionId}: ${errMsg}`);
+  }
+  process.exit(1);
 }
 
 function tryDeliverInbox(endpoint, payload, timeoutMs = 2000) {
@@ -119,9 +260,27 @@ function fallbackHcSend() {
   process.exit(res.status ?? 1);
 }
 
-// Resolve target ID (handles names like "demo2" -> "t1w")
+const daemonState = readDaemonState();
+
+// 1. Direct daemon session ID target (sess_*).
+if (isDaemonSessionId(target)) {
+  await deliverToDaemonSession(daemonState, target, null);
+}
+
+// 2. Fast path for legacy hc terminals with an active inbox socket (e.g., t4c).
 let targetId = target;
 let metaPath = path.join(inboxDir, `${sanitizeId(targetId)}.json`);
+
+// 3. If no direct inbox file matches, check live daemon sessions by sessionName.
+if (!fs.existsSync(metaPath) && daemonState) {
+  const daemonSessions = await fetchDaemonSessions(daemonState);
+  const matched = matchDaemonSessionByName(daemonSessions, target);
+  if (matched?.id) {
+    await deliverToDaemonSession(daemonState, matched.id, daemonSessions);
+  }
+}
+
+// 4. Legacy hc resolution (handles terminal names like "demo2" -> "t1w").
 if (!fs.existsSync(metaPath)) {
   const info = resolveTerminalInfo(target);
   if (info?.address) {
@@ -147,8 +306,13 @@ if (!meta?.endpoint) {
 
 let fromName = null;
 if (from) {
-  const info = resolveTerminalInfo(from);
-  if (info?.name) fromName = info.name;
+  if (isDaemonSessionId(from)) {
+    const sessions = daemonState ? await fetchDaemonSessions(daemonState) : null;
+    fromName = resolveSenderName(from, sessions);
+  } else {
+    const info = resolveTerminalInfo(from);
+    if (info?.name) fromName = info.name;
+  }
 }
 
 const ack = await tryDeliverInbox(meta.endpoint, {

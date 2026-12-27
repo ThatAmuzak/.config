@@ -82,3 +82,22 @@ if ($zoxideInit = Get-CachedInitFile -Name 'zoxide' -ExePath "$env:USERPROFILE\s
         }
     }
 }
+
+$global:__herdr_flip_shim = Join-Path $env:USERPROFILE '.config\herdr-app\agent-daemon\flip-launch.ps1'
+function agy-raw {
+    $exe = (Get-Command -Name 'agy.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $exe) { $exe = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe' }
+    & $exe @args
+}
+function pi-raw {
+    $launcher = Join-Path $env:USERPROFILE '.config\pi\bin\pi-launcher.js'
+    if ([System.IO.File]::Exists($launcher)) {
+        & node $launcher @args
+    } else {
+        $exe = (Get-Command -Name 'pi.cmd' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        if (-not $exe) { $exe = 'pi.cmd' }
+        & $exe @args
+    }
+}
+function agy { & $global:__herdr_flip_shim 'agy' @args }
+function pi  { & $global:__herdr_flip_shim 'pi' @args }

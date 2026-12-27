@@ -5,7 +5,7 @@ description: Trigger subagent orchestration using herdr-core (hc) persistent ter
 
 # herdr-subagents
 
-Spawn and coordinate interactive subagents directly in `herdr-core` (`hc`). Your own terminal address is `$HC_TERMINAL_ID`. Children you start end when you end unless started with `--outlive-parent`.
+Spawn and coordinate interactive subagents directly in `herdr-core` (`hc`). Your own address is `$HC_TERMINAL_ID` (legacy PTY terminals) or `$AGENT_SESSION_ID` (when running inside `agent-daemon` / `unified-agent`, where `HC_TERMINAL_ID` is intentionally unset — `hc-spawn` and `hc-msg` already fall back to `AGENT_SESSION_ID`). Children you start end when you end unless started with `--outlive-parent`.
 
 ## 1. Check templates and spawn
 
@@ -28,7 +28,7 @@ Do not let children spawn more subagents unless explicitly assigned.
 ## 2. Two-way comms and steering
 
 - Inspect state and screen: `hc ls`, `hc get <t>`, `hc read --lines 100 <t>` (`--lines 0` = visible screen only).
-- Send a task, answer, or steer: prefer `hc-msg <t> "<message>"` (or `hc-msg --steer <t> "<message>"` for mid-task steering, `--next-turn` to defer). For `pi` sessions running `hc-inbox.ts`, `hc-msg` delivers directly through the `pi` extension API (named pipe/socket, zero PTY typing, never touches unfinished drafts). For non-`pi` targets (shells, other CLIs, or sessions before `/reload`), `hc-msg` falls back to `hc send` automatically.
+- Send a task, answer, or steer: prefer `hc-msg <t> "<message>"` (or `hc-msg --steer <t> "<message>"` for mid-task steering, `--next-turn` to defer). For `pi` sessions running `hc-inbox.ts`, `hc-msg` delivers directly through the `pi` extension API (named pipe/socket, zero PTY typing, never touches unfinished drafts). For non-`pi` targets (shells, other CLIs, or sessions before `/reload`), `hc-msg` falls back to `hc send` automatically. On daemon sessions (`sess_*`), `hc-msg` does not fall back to `hc send` on failure; if `--steer` fails because the target harness does not support mid-turn steer (e.g. a streaming `agy` session), retry without `--steer` so `agent-daemon` queues it as a follow-up.
 - Interrupt current turn without killing the session: `hc interrupt <t>` (use this to abort a blocking single-command tool call immediately).
 - Take over manually if needed: `hc attach <t>` (`Ctrl+\` detaches).
 - Peer-to-peer or child-to-parent: any terminal can run `hc-msg <target-id> "<message>"` (or `hc send <target-id> "<message>"` if `hc-msg` is unavailable).

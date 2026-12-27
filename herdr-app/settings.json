@@ -1,9 +1,10 @@
 {
-  "zoom": 1.399999976158142,
+  "zoom": 1.5,
   "sounds": {
     "enabled": false
   },
   "font": "FiraCode Nerd Font",
+  "font_family": "FiraCode Nerd Font",
   "font_ligatures": true,
   "terminal_rtl": false,
   "terminal_line_height": 1.0,

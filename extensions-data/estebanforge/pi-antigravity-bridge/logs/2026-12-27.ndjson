@@ -1,0 +1,1 @@
+{"ts":"2026-12-27T10:50:18.998Z","level":"error","event":"call-tool-fail","data":{"name":"powershell","callId":"9d3e972a-3dfd-4d6f-8db6-438efcb00151","msg":"agy disconnected before the tool result arrived"}}

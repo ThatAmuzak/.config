@@ -1,0 +1,12 @@
+{
+  "name": "herdr-agent-daemon",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "scripts": {
+    "start": "node ./launcher.mjs",
+    "status": "node ./launcher.mjs --status",
+    "stop": "node ./launcher.mjs --stop",
+    "test": "node --test test/*.test.mjs"
+  }
+}

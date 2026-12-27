@@ -314,6 +314,86 @@ function findTermSpaceId(term, pane, tabSpace, termByAddr, spaceById, activeSpac
   return null;
 }
 
+function resolveUnifiedAgentPane(ev, sourceTerm, paneById, tabById, tabSpace, activeSpaceId) {
+  const flips = shared("unified-agent.flips");
+  const uaPanes = shared("unified-agent.panes");
+  const uaSessions = shared("unified-agent.sessions");
+
+  const buildMatch = (paneId, metaOverride = null) => {
+    if (!paneId) return null;
+    const pane = paneById.get(paneId);
+    if (!pane || pane.mod !== "unified-agent") return null;
+    const meta = metaOverride || (uaPanes && typeof uaPanes === "object" ? uaPanes[paneId] : null);
+    return { pane, isSubagent: Boolean(meta?.isSubagent) };
+  };
+
+  if (ev.terminal && flips && typeof flips === "object") {
+    const flip = flips[ev.terminal];
+    if (flip && typeof flip === "object" && flip.paneId) {
+      const match = buildMatch(flip.paneId);
+      if (match) return match;
+    }
+  }
+
+  if (ev.sessionId) {
+    if (uaPanes && typeof uaPanes === "object") {
+      for (const [pid, meta] of Object.entries(uaPanes)) {
+        if (meta && meta.sessionId === ev.sessionId) {
+          const match = buildMatch(pid, meta);
+          if (match) return match;
+        }
+      }
+    }
+    if (uaSessions && typeof uaSessions === "object") {
+      for (const [pid, sess] of Object.entries(uaSessions)) {
+        if (sess && sess.sessionId === ev.sessionId) {
+          const match = buildMatch(pid);
+          if (match) return match;
+        }
+      }
+    }
+    if (flips && typeof flips === "object") {
+      for (const flip of Object.values(flips)) {
+        if (flip && flip.sessionId === ev.sessionId && flip.paneId) {
+          const match = buildMatch(flip.paneId);
+          if (match) return match;
+        }
+      }
+    }
+  }
+
+  // Only fall back to focused/sole unified-agent pane when the event does not
+  // belong to a distinct regular terminal or subagent.
+  if (sourceTerm && (isSubagentTerminal(sourceTerm, null, tabById) || sourceTerm.labels?.["herdr.tab"])) {
+    return null;
+  }
+
+  const targetSpace = ev.space || activeSpaceId || "";
+  const f = focused();
+  if (f?.pane) {
+    const match = buildMatch(f.pane);
+    if (match && (!targetSpace || tabSpace.get(match.pane.tab) === targetSpace)) {
+      return match;
+    }
+  }
+
+  if (targetSpace) {
+    const candidates = [];
+    for (const p of paneById.values()) {
+      if (p.mod !== "unified-agent") continue;
+      if (tabSpace.get(p.tab) !== targetSpace) continue;
+      const meta = uaPanes && typeof uaPanes === "object" ? uaPanes[p.pane] : null;
+      if (meta?.isSubagent) continue;
+      candidates.push(p);
+    }
+    if (candidates.length === 1) {
+      return { pane: candidates[0], isSubagent: false };
+    }
+  }
+
+  return null;
+}
+
 export default class AutoFiles extends View {
   init(_props, cx) {
     this.busy = false;
@@ -575,7 +655,10 @@ export default class AutoFiles extends View {
         if (typeof ev?.path === "string" && ev.path.trim()) {
           this.pendingEvents.push({
             terminal: typeof ev.terminal === "string" ? ev.terminal.trim() : "",
+            sessionId: typeof ev.sessionId === "string" ? ev.sessionId.trim() : "",
+            space: typeof ev.space === "string" ? ev.space.trim() : "",
             path: ev.path.trim(),
+            explicit: ev.explicit === true,
             ts: typeof ev.ts === "number" ? ev.ts : Date.now(),
             attempts: 0,
           });
@@ -875,8 +958,10 @@ export default class AutoFiles extends View {
 
       const termByAddr = new Map(allTerms.map((t) => [t.address, t]));
       const paneByTerm = new Map();
+      const paneById = new Map();
       const panesByTab = new Map();
       for (const p of allPanes) {
+        paneById.set(p.pane, p);
         if (p.terminal) paneByTerm.set(p.terminal, p);
         if (!panesByTab.has(p.tab)) panesByTab.set(p.tab, []);
         panesByTab.get(p.tab).push(p);
@@ -1059,7 +1144,7 @@ export default class AutoFiles extends View {
         }
 
         const ev = this.pendingEvents[0];
-        if (isNoisePath(ev.path)) {
+        if (!ev.explicit && isNoisePath(ev.path)) {
           this.pendingEvents.shift();
           continue;
         }
@@ -1071,14 +1156,29 @@ export default class AutoFiles extends View {
         }
 
         const sourceTerm = ev.terminal ? termByAddr.get(ev.terminal) : null;
-        const sourcePane = ev.terminal ? paneByTerm.get(ev.terminal) : null;
+        let sourcePane = ev.terminal ? paneByTerm.get(ev.terminal) : null;
+        let uaIsSubagent = false;
+        if (!sourcePane) {
+          const uaMatch = resolveUnifiedAgentPane(
+            ev,
+            sourceTerm,
+            paneById,
+            tabById,
+            tabSpace,
+            activeSpaceId
+          );
+          if (uaMatch) {
+            sourcePane = uaMatch.pane;
+            uaIsSubagent = uaMatch.isSubagent;
+          }
+        }
         const spaceId = findTermSpaceId(
           sourceTerm,
           sourcePane,
           tabSpace,
           termByAddr,
           spaceById,
-          activeSpaceId
+          ev.space && spaceById.has(ev.space) ? ev.space : activeSpaceId
         );
         if (!spaceId) {
           this.pendingEvents.shift();
@@ -1109,8 +1209,8 @@ export default class AutoFiles extends View {
           continue;
         }
 
-        // Case B: Space has auto-files toggled OFF -> pause opening new files.
-        if (!isSpaceEnabled(spaceId)) {
+        // Case B: Space has auto-files toggled OFF -> pause opening new files (unless explicitly clicked).
+        if (!ev.explicit && !isSpaceEnabled(spaceId)) {
           this.pendingEvents.shift();
           continue;
         }
@@ -1136,7 +1236,7 @@ export default class AutoFiles extends View {
           break;
         }
 
-        const isSubagent = isSubagentTerminal(sourceTerm, sourcePane, tabById);
+        const isSubagent = uaIsSubagent || isSubagentTerminal(sourceTerm, sourcePane, tabById);
         const sourceTab = sourcePane ? tabById.get(sourcePane.tab) : null;
         const canSplitMainAgent =
           !isSubagent &&
