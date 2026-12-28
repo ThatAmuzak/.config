@@ -1,13 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 $harness = if ($args.Count -ge 1) { [string]$args[0] } else { '' }
-[string[]]$rawArgs = if ($args.Count -gt 1) {
-    $list = [System.Collections.Generic.List[string]]::new()
-    for ($k = 1; $k -lt $args.Count; $k++) { $list.Add([string]$args[$k]) }
-    $list.ToArray()
-} else {
-    [string[]]@()
-}
+[string[]]$rawArgs = @($args | Select-Object -Skip 1 | ForEach-Object { [string]$_ })
 
 function Invoke-RawBinary([string]$target, [object[]]$passArgs) {
     if ($target -eq 'agy') {
@@ -50,12 +44,11 @@ if ($harness -ne 'agy' -and $harness -ne 'pi') {
     exit 1
 }
 
-function Test-UnifiedUiEnabled([string]$flagPath) {
-    if (-not [System.IO.File]::Exists($flagPath)) {
-        return $true
-    }
+function Test-KelpieUiEnabled([string]$flagPath, [string]$legacyPath) {
+    $target = if ([System.IO.File]::Exists($flagPath)) { $flagPath } elseif ([System.IO.File]::Exists($legacyPath)) { $legacyPath } else { $null }
+    if (-not $target) { return $true }
     try {
-        $raw = [System.IO.File]::ReadAllText($flagPath)
+        $raw = [System.IO.File]::ReadAllText($target)
         if ([string]::IsNullOrWhiteSpace($raw)) { return $true }
         $cfg = $raw | ConvertFrom-Json
         if ($null -ne $cfg.PSObject.Properties['enabled'] -and $cfg.enabled -is [bool]) {
@@ -67,15 +60,24 @@ function Test-UnifiedUiEnabled([string]$flagPath) {
     return $true
 }
 
-$forceUnified = $false
+function Get-FlagValue([bool]$hasInlineVal, [string]$inlineVal, [string[]]$argv, [ref]$indexRef) {
+    if ($hasInlineVal) { return $inlineVal }
+    if (($indexRef.Value + 1) -lt $argv.Count) {
+        $indexRef.Value++
+        return [string]$argv[$indexRef.Value]
+    }
+    return $null
+}
+
+$forceKelpie = $false
 $filteredArgs = [System.Collections.Generic.List[string]]::new()
 $beforeDoubleDash = $true
 foreach ($a in $rawArgs) {
     if ($beforeDoubleDash) {
         if ($a -eq '--') {
             $beforeDoubleDash = $false
-        } elseif ($a -eq '--unified') {
-            $forceUnified = $true
+        } elseif ($a -eq '--kelpie' -or $a -eq '--unified') {
+            $forceKelpie = $true
             continue
         }
     }
@@ -93,8 +95,9 @@ $herdrAppHome = if (-not [string]::IsNullOrWhiteSpace($env:HERDR_APP_HOME)) {
 } else {
     Join-Path $env:USERPROFILE '.config\herdr-app'
 }
-$unifiedUiFlagPath = Join-Path $herdrAppHome 'data\agent-daemon\unified-ui-enabled.json'
-if (-not $forceUnified -and -not (Test-UnifiedUiEnabled $unifiedUiFlagPath)) {
+$kelpieUiFlagPath = Join-Path $herdrAppHome 'data\agent-daemon\kelpie-ui-enabled.json'
+$legacyUiFlagPath = Join-Path $herdrAppHome 'data\agent-daemon\unified-ui-enabled.json'
+if (-not $forceKelpie -and -not (Test-KelpieUiEnabled $kelpieUiFlagPath $legacyUiFlagPath)) {
     Invoke-RawBinary $harness $rawArgs
 }
 
@@ -140,16 +143,14 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
         $promptParts.Add($arg)
         continue
     }
-
     if ($arg -eq '--') {
         $seenDoubleDash = $true
         continue
     }
 
-    # Check --flag=value form.
     $eqIdx = $arg.IndexOf('=')
-    $flagName = if ($eqIdx -gt 0 -and $arg.StartsWith('--')) { $arg.Substring(0, $eqIdx) } else { $arg }
     $hasInlineVal = ($eqIdx -gt 0 -and $arg.StartsWith('--'))
+    $flagName = if ($hasInlineVal) { $arg.Substring(0, $eqIdx) } else { $arg }
     $inlineVal = if ($hasInlineVal) { $arg.Substring($eqIdx + 1) } else { $null }
 
     if ($passthroughFlags.Contains($flagName)) {
@@ -181,11 +182,7 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
             }
             if (-not [string]::IsNullOrWhiteSpace($val)) {
                 $sessionProps['resume'] = $val
-                if ($harness -eq 'agy') {
-                    $sessionProps['conversationId'] = $val
-                } else {
-                    $sessionProps['sessionPath'] = $val
-                }
+                if ($harness -eq 'agy') { $sessionProps['conversationId'] = $val } else { $sessionProps['sessionPath'] = $val }
             } elseif ($flagName -eq '-r' -or $flagName -eq '--resume') {
                 $sessionProps['openResumePicker'] = $true
             } else {
@@ -193,60 +190,29 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
             }
         }
         '--model' {
-            if ($hasInlineVal) {
-                $sessionProps['model'] = $inlineVal
-            } elseif (($i + 1) -lt $rawArgs.Count) {
-                $i++
-                $sessionProps['model'] = [string]$rawArgs[$i]
-            } else {
-                Invoke-RawBinary $harness $rawArgs
-            }
+            $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
+            if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
+            $sessionProps['model'] = $val
         }
         '--provider' {
-            if ($hasInlineVal) {
-                $sessionProps['provider'] = $inlineVal
-            } elseif (($i + 1) -lt $rawArgs.Count) {
-                $i++
-                $sessionProps['provider'] = [string]$rawArgs[$i]
-            } else {
-                Invoke-RawBinary $harness $rawArgs
-            }
+            $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
+            if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
+            $sessionProps['provider'] = $val
         }
         { $_ -eq '--effort' -or $_ -eq '--thinking' } {
-            $val = $null
-            if ($hasInlineVal) {
-                $val = $inlineVal
-            } elseif (($i + 1) -lt $rawArgs.Count) {
-                $i++
-                $val = [string]$rawArgs[$i]
-            } else {
-                Invoke-RawBinary $harness $rawArgs
-            }
-            if ($harness -eq 'agy') {
-                $sessionProps['effort'] = $val
-            } else {
-                $sessionProps['thinkingLevel'] = $val
-            }
+            $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
+            if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
+            if ($harness -eq 'agy') { $sessionProps['effort'] = $val } else { $sessionProps['thinkingLevel'] = $val }
         }
         { $_ -eq '-i' -or $_ -eq '--prompt-interactive' } {
-            if ($hasInlineVal) {
-                $promptParts.Add($inlineVal)
-            } elseif (($i + 1) -lt $rawArgs.Count) {
-                $i++
-                $promptParts.Add([string]$rawArgs[$i])
-            } else {
-                Invoke-RawBinary $harness $rawArgs
-            }
+            $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
+            if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
+            $promptParts.Add($val)
         }
         { $_ -eq '-n' -or $_ -eq '--name' } {
-            if ($hasInlineVal) {
-                $sessionProps['name'] = $inlineVal
-            } elseif (($i + 1) -lt $rawArgs.Count) {
-                $i++
-                $sessionProps['name'] = [string]$rawArgs[$i]
-            } else {
-                Invoke-RawBinary $harness $rawArgs
-            }
+            $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
+            if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
+            $sessionProps['name'] = $val
         }
         '--dangerously-skip-permissions' {
             $sessionProps['skipPermissions'] = $true
@@ -258,7 +224,6 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
             $sessionProps['noSession'] = $true
         }
         default {
-            # Unrecognized flag: pass straight through so no CLI flag is silently dropped.
             Invoke-RawBinary $harness $rawArgs
         }
     }
@@ -268,13 +233,14 @@ if ($promptParts.Count -gt 0) {
     $sessionProps['initialPrompt'] = ($promptParts -join ' ')
 }
 
-# Locate our own pane in the live Herdr window; fall back to raw if headless / detached.
+# Locate our own pane (and space) in the live Herdr window; fall back to raw if headless / detached.
 $lsRes = Invoke-HerdrApp @('ls')
 if ($lsRes.Code -ne 0 -or [string]::IsNullOrWhiteSpace($lsRes.Stdout)) {
     Invoke-RawBinary $harness $rawArgs
 }
 
 $paneId = $null
+$spaceId = $null
 try {
     $lsObj = $lsRes.Stdout | ConvertFrom-Json
     foreach ($sp in $lsObj.spaces) {
@@ -282,6 +248,7 @@ try {
             foreach ($term in $tab.terminals) {
                 if ($term.terminal -eq $env:HC_TERMINAL_ID -and $term.pane) {
                     $paneId = [string]$term.pane
+                    if ($sp.id) { $spaceId = [string]$sp.id }
                     break
                 }
             }
@@ -296,11 +263,14 @@ try {
 if (-not $paneId) {
     Invoke-RawBinary $harness $rawArgs
 }
+if ($spaceId) {
+    $sessionProps['space'] = $spaceId
+}
 
 $splitPayload = @{
     direction = 'right'
     pane      = $paneId
-    mod       = 'unified-agent'
+    mod       = 'kelpie'
     props     = $sessionProps
 } | ConvertTo-Json -Compress -Depth 6
 

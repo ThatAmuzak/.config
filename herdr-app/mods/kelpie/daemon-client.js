@@ -48,7 +48,7 @@ async function readDaemonState() {
 
 async function ensureDaemonAndReadState() {
   const existing = await readDaemonState();
-  if (existing) return existing;
+  if (existing) return { state: existing, launched: false };
   const res = await exec("node", [daemonLauncherPath()], { timeout: 15000 });
   if (res.code !== 0) {
     throw new Error((res.stderr || res.stdout || `launcher exit ${res.code}`).trim());
@@ -57,14 +57,16 @@ async function ensureDaemonAndReadState() {
   if (stdout) {
     try {
       const parsed = JSON.parse(stdout);
-      if (parsed?.token && (parsed.wsUrl || parsed.port)) return parsed;
+      if (parsed?.token && (parsed.wsUrl || parsed.port)) {
+        return { state: parsed, launched: true };
+      }
     } catch {
       // Fall through to re-reading state.json.
     }
   }
   const fresh = await readDaemonState();
   if (!fresh) throw new Error("Agent daemon started but state.json is missing");
-  return fresh;
+  return { state: fresh, launched: true };
 }
 
 function buildWsUrl(state) {
@@ -145,6 +147,7 @@ export class DaemonClient {
     this.heartbeatTimeoutTask = null;
     this.heartbeatPendingId = null;
     this.heartbeatSentAt = 0;
+    this.activeCx = null;
   }
 
   getConnectionState(wasConnected = this.hasConnectedOnce) {
@@ -295,9 +298,9 @@ export class DaemonClient {
     return info;
   }
 
-  async #invokeOnReconnect(info) {
+  async #invokeOnReconnect(info, cx) {
     try {
-      await this.onReconnect?.(info);
+      await this.onReconnect?.(info, cx);
     } catch (err) {
       console.warn?.("DaemonClient onReconnect failed:", err);
     }
@@ -305,6 +308,7 @@ export class DaemonClient {
 
   async connect(cx) {
     if (this.disposed || this.connecting || this.connected) return this.connected;
+    if (cx) this.activeCx = cx;
     this.connecting = true;
     this.#cancelReconnect();
     const isReconnecting = this.hasConnectedOnce || this.retryAttempt > 0;
@@ -315,7 +319,11 @@ export class DaemonClient {
     this.onStatus?.("connecting", isReconnecting ? this.lastError : "", this.getConnectionState());
 
     try {
-      let state = await ensureDaemonAndReadState();
+      const ensured = await ensureDaemonAndReadState();
+      let state = ensured.state;
+      if (ensured.launched) {
+        this.lastDaemonLaunchAt = Date.now();
+      }
       if (this.disposed) return false;
       let socket;
       try {
@@ -392,10 +400,11 @@ export class DaemonClient {
     this.retryAttempt = 0;
     this.nextRetryMs = null;
     this.lastDaemonLaunchAt = 0;
+    const prevWasConnected = this.hasConnectedOnce;
     cx.spawn(async (taskCx) => {
       const ok = await this.connect(taskCx);
       if (ok && !this.disposed) {
-        await this.#invokeOnReconnect(this.getConnectionState(true));
+        await this.#invokeOnReconnect(this.getConnectionState(prevWasConnected), taskCx);
       }
     });
   }
@@ -427,8 +436,6 @@ export class DaemonClient {
         this.heartbeatTimeoutTask = null;
         if (this.disposed || this.conn !== conn || conn.closed || !this.connected) return;
         if (this.heartbeatPendingId !== id) return;
-        // If inbound frames arrived after this ping was sent, the socket is actively
-        // delivering traffic; defer failure until a quiet timeout window passes.
         if (this.rxSeq > sentRxSeq) {
           this.heartbeatPendingId = null;
           this.heartbeatSentAt = 0;
@@ -469,6 +476,7 @@ export class DaemonClient {
     for (const [id, p] of this.pending.entries()) {
       if (p.deadlineAt > 0 && now >= p.deadlineAt) {
         this.pending.delete(id);
+        cancelTask(p.timerTask);
         p.reject(new Error(`Agent daemon request timed out: ${p.type}`));
       }
     }
@@ -495,6 +503,7 @@ export class DaemonClient {
       const p = this.pending.get(parsed.id);
       if (p && p.conn === conn) {
         this.pending.delete(parsed.id);
+        cancelTask(p.timerTask);
         if (parsed.ok) p.resolve(parsed.data);
         else p.reject(new Error(parsed.error || "Daemon request failed"));
       }
@@ -506,6 +515,7 @@ export class DaemonClient {
 
   #readLoop(conn, cx) {
     cx.spawn(async (taskCx) => {
+      this.activeCx = taskCx;
       let disconnectReason = "";
       try {
         while (!this.disposed && this.conn === conn && !conn.closed) {
@@ -588,9 +598,10 @@ export class DaemonClient {
     this.reconnectTask = cx.timer.after(effectiveDelay, async (timerCx) => {
       this.reconnectTask = null;
       if (this.disposed || this.connected || this.connecting) return;
+      const prevWasConnected = this.hasConnectedOnce;
       const ok = await this.connect(timerCx);
       if (ok && !this.disposed) {
-        await this.#invokeOnReconnect(this.getConnectionState(true));
+        await this.#invokeOnReconnect(this.getConnectionState(prevWasConnected), timerCx);
       }
     });
     if (effectiveInfo) {
@@ -607,13 +618,24 @@ export class DaemonClient {
     const timeoutMs = normalizeMs(options?.timeoutMs, this.requestTimeoutMs, true);
     const deadlineAt = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
     const packet = JSON.stringify({ id, type, ...payload });
+    const timerCx = options?.cx || this.activeCx;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, conn, type, deadlineAt });
+      let timerTask = null;
+      if (timeoutMs > 0 && timerCx?.timer?.after) {
+        timerTask = timerCx.timer.after(timeoutMs, () => {
+          const p = this.pending.get(id);
+          if (!p) return;
+          this.pending.delete(id);
+          p.reject(new Error(`Agent daemon request timed out: ${type}`));
+        });
+      }
+      this.pending.set(id, { resolve, reject, conn, type, deadlineAt, timerTask });
       let writePromise;
       try {
         writePromise = conn.socket.write(packet);
       } catch (err) {
         this.pending.delete(id);
+        cancelTask(timerTask);
         this.#beginDisconnect(conn, errorMessage(err, "WebSocket write failed"));
         reject(err);
         return;
@@ -621,6 +643,7 @@ export class DaemonClient {
       Promise.resolve(writePromise).catch((err) => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
+          cancelTask(timerTask);
           reject(err);
         }
         if (this.conn === conn && !conn.closed) {
@@ -632,6 +655,7 @@ export class DaemonClient {
 
   #rejectAll(err) {
     for (const p of this.pending.values()) {
+      cancelTask(p.timerTask);
       p.reject(err);
     }
     this.pending.clear();

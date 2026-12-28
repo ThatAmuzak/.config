@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { attachJsonlLineReader, serializeJsonLine } from "../jsonl.mjs";
+import { attachJsonlLineReader } from "../jsonl.mjs";
 import { discoverStartupContext } from "../discovery.mjs";
 import { extractMediaFromContent, extractMediaFromPromptImages } from "../media.mjs";
 import {
@@ -11,6 +11,14 @@ import {
   computeContextPercent,
   formatError,
 } from "../protocol.mjs";
+import {
+  buildChildEnv,
+  buildMediaCtx,
+  createStderrRingBuffer,
+  forceKillTree,
+  waitForExit,
+  zeroUsageTotals,
+} from "./process-utils.mjs";
 
 const PI_CAPABILITIES = Object.freeze({
   streamsThinking: true,
@@ -23,11 +31,12 @@ const PI_CAPABILITIES = Object.freeze({
   nativeDiffs: true,
   supportsModelSwitch: true,
   supportsEffortCycle: true,
+  supportsTree: true,
 });
 
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 const FILE_MUTATION_TOOLS = new Set(["edit", "write"]);
-const MAX_STDERR_BYTES = 16 * 1024;
+const PENDING_USER_TTL_MS = 10000;
 const SKILL_INVOCATION_RE = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/;
 const EXPANDED_SKILL_RE = /^<skill name="([^"]+)" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/;
 
@@ -143,6 +152,7 @@ function normalizeModelRef(model) {
 
 function normalizeCommand(cmd) {
   if (!cmd || typeof cmd !== "object") return null;
+  if (cmd.name === "kelpie-navigate-tree") return null;
   return {
     name: cmd.name,
     description: cmd.description || "",
@@ -150,6 +160,242 @@ function normalizeCommand(cmd) {
     scope: cmd.sourceInfo?.scope || null,
     path: cmd.sourceInfo?.path || null,
   };
+}
+
+function summarizeTreeEntry(entry) {
+  if (!entry || typeof entry !== "object") {
+    return { role: "entry", preview: "", fullText: "", editorText: null, defaultHidden: true };
+  }
+  if (entry.type === "message" && entry.message) {
+    const msg = entry.message;
+    const role = msg.role || "message";
+    if (role === "user") {
+      const text = extractContentText(msg.content).trim();
+      const single = text.replace(/\s+/g, " ").trim();
+      return {
+        role: "user",
+        preview: single.slice(0, 140),
+        fullText: text.slice(0, 800),
+        editorText: text,
+        defaultHidden: false,
+      };
+    }
+    if (role === "assistant") {
+      const text = extractContentText(msg.content).trim();
+      const single = text.replace(/\s+/g, " ").trim();
+      const hasError = msg.stopReason === "error" || msg.stopReason === "aborted";
+      const toolCalls = Array.isArray(msg.content)
+        ? msg.content.filter((b) => b?.type === "toolCall").map((b) => b.name).filter(Boolean)
+        : [];
+      const preview = single
+        ? single.slice(0, 140)
+        : hasError
+          ? `[${msg.stopReason}: ${msg.errorMessage || "stopped"}]`
+          : toolCalls.length > 0
+            ? `[tools: ${toolCalls.slice(0, 4).join(", ")}]`
+            : "(assistant)";
+      const defaultHidden = !single && !hasError;
+      return {
+        role: "assistant",
+        preview,
+        fullText: (text || preview).slice(0, 800),
+        editorText: null,
+        defaultHidden,
+      };
+    }
+    if (role === "toolResult") {
+      const label = msg.toolName || "tool";
+      const text = extractContentText(msg.content).replace(/\s+/g, " ").trim();
+      return {
+        role: "tool",
+        preview: `${label}: ${text.slice(0, 100)}`.trim(),
+        fullText: `${label} ${text.slice(0, 400)}`,
+        editorText: null,
+        defaultHidden: true,
+      };
+    }
+    const text = extractContentText(msg.content).trim();
+    return {
+      role,
+      preview: text.replace(/\s+/g, " ").slice(0, 140),
+      fullText: text.slice(0, 600),
+      editorText: null,
+      defaultHidden: role !== "bashExecution",
+    };
+  }
+  if (entry.type === "branch_summary") {
+    const text = String(entry.summary || "").trim();
+    return {
+      role: "branch_summary",
+      preview: text.replace(/\s+/g, " ").slice(0, 140) || "(branch summary)",
+      fullText: text.slice(0, 800),
+      editorText: null,
+      defaultHidden: false,
+    };
+  }
+  if (entry.type === "compaction") {
+    const text = String(entry.summary || "").trim();
+    return {
+      role: "compaction",
+      preview: text.replace(/\s+/g, " ").slice(0, 140) || "(compaction)",
+      fullText: text.slice(0, 800),
+      editorText: null,
+      defaultHidden: false,
+    };
+  }
+  if (entry.type === "custom_message") {
+    const text = extractContentText(entry.content).trim();
+    return {
+      role: "custom",
+      preview: `[${entry.customType || "custom"}] ${text.replace(/\s+/g, " ").slice(0, 120)}`,
+      fullText: text.slice(0, 600),
+      editorText: text || null,
+      defaultHidden: false,
+    };
+  }
+  if (entry.type === "model_change") {
+    const label = entry.provider ? `${entry.provider}/${entry.modelId}` : entry.modelId || "";
+    return {
+      role: "model",
+      preview: `model → ${label}`,
+      fullText: label,
+      editorText: null,
+      defaultHidden: true,
+    };
+  }
+  if (entry.type === "thinking_level_change") {
+    return {
+      role: "thinking",
+      preview: `thinking → ${entry.thinkingLevel || ""}`,
+      fullText: String(entry.thinkingLevel || ""),
+      editorText: null,
+      defaultHidden: true,
+    };
+  }
+  return {
+    role: entry.type || "entry",
+    preview: String(entry.name || entry.label || entry.type || "").slice(0, 120),
+    fullText: "",
+    editorText: null,
+    defaultHidden: true,
+  };
+}
+
+export function flattenPiTree(roots, currentLeafId = null) {
+  if (!Array.isArray(roots) || roots.length === 0) return [];
+  const allNodes = [];
+  const preStack = [...roots];
+  while (preStack.length > 0) {
+    const node = preStack.pop();
+    if (!node?.entry) continue;
+    allNodes.push(node);
+    const children = Array.isArray(node.children) ? node.children : [];
+    for (let i = children.length - 1; i >= 0; i--) preStack.push(children[i]);
+  }
+
+  const containsActive = new Map();
+  const entryById = new Map();
+  for (let i = allNodes.length - 1; i >= 0; i--) {
+    const node = allNodes[i];
+    entryById.set(node.entry.id, node.entry);
+    let has = Boolean(currentLeafId && node.entry.id === currentLeafId);
+    const children = Array.isArray(node.children) ? node.children : [];
+    for (const child of children) {
+      if (containsActive.get(child)) has = true;
+    }
+    containsActive.set(node, has);
+  }
+
+  const activePathIds = new Set();
+  let cur = currentLeafId;
+  while (cur) {
+    activePathIds.add(cur);
+    const e = entryById.get(cur);
+    if (!e) break;
+    cur = e.parentId ?? null;
+  }
+
+  const multipleRoots = roots.length > 1;
+  const orderedRoots = [...roots].sort(
+    (a, b) => Number(Boolean(containsActive.get(b))) - Number(Boolean(containsActive.get(a)))
+  );
+  const stack = [];
+  for (let i = orderedRoots.length - 1; i >= 0; i--) {
+    stack.push([orderedRoots[i], multipleRoots ? 1 : 0, multipleRoots, multipleRoots, i === orderedRoots.length - 1, [], multipleRoots]);
+  }
+
+  const out = [];
+  while (stack.length > 0) {
+    const [node, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild] = stack.pop();
+    const entry = node?.entry;
+    if (!entry || entry.type === "usage") continue;
+
+    const displayIndent = multipleRoots ? Math.max(0, indent - 1) : indent;
+    const connectorDisplayed = showConnector && !isVirtualRootChild;
+    const connectorPos = Math.max(0, displayIndent - 1);
+
+    let prefix = "";
+    if (displayIndent > 0) {
+      const cols = new Array(displayIndent).fill("   ");
+      for (const g of gutters) {
+        if (g.position >= 0 && g.position < displayIndent) {
+          cols[g.position] = g.show ? "│  " : "   ";
+        }
+      }
+      if (connectorDisplayed && connectorPos < displayIndent) {
+        cols[connectorPos] = isLast ? "└─ " : "├─ ";
+      }
+      prefix = cols.join("");
+    }
+
+    const summary = summarizeTreeEntry(entry);
+    out.push({
+      id: entry.id,
+      parentId: entry.parentId ?? null,
+      type: entry.type,
+      role: summary.role,
+      preview: summary.preview,
+      fullText: summary.fullText,
+      editorText: summary.editorText,
+      label: node.label || "",
+      timestamp: entry.timestamp || null,
+      isLeaf: Boolean(currentLeafId && entry.id === currentLeafId),
+      isActivePath: activePathIds.has(entry.id),
+      defaultHidden: summary.defaultHidden,
+      prefix,
+      indent: displayIndent,
+    });
+
+    const children = Array.isArray(node.children) ? node.children : [];
+    const multipleChildren = children.length > 1;
+    const prioritized = [];
+    const rest = [];
+    for (const child of children) {
+      if (containsActive.get(child)) prioritized.push(child);
+      else rest.push(child);
+    }
+    const orderedChildren = [...prioritized, ...rest];
+    const childIndent = multipleChildren
+      ? indent + 1
+      : justBranched && indent > 0
+        ? indent + 1
+        : indent;
+    const childGutters = connectorDisplayed
+      ? [...gutters, { position: connectorPos, show: !isLast }]
+      : gutters;
+    for (let i = orderedChildren.length - 1; i >= 0; i--) {
+      stack.push([
+        orderedChildren[i],
+        childIndent,
+        multipleChildren,
+        multipleChildren,
+        i === orderedChildren.length - 1,
+        childGutters,
+        false,
+      ]);
+    }
+  }
+  return out;
 }
 
 export function normalizeHistory(messages, mediaCtx = {}) {
@@ -288,46 +534,6 @@ function parseSpawnArgs(options, config, internal = {}) {
   return { command: process.execPath, args };
 }
 
-function buildChildEnv(internal = {}, options = {}, id = "") {
-  const env = { ...process.env };
-  // Prevent nested pi extensions from emitting duplicate file events or overwriting shell state.
-  delete env.HC_TERMINAL_ID;
-  if (id) {
-    env.AGENT_SESSION_ID = id;
-  }
-  if (options?.parent) {
-    env.AGENT_PARENT_ID = String(options.parent);
-  }
-  if (internal.env && typeof internal.env === "object") {
-    for (const [k, v] of Object.entries(internal.env)) {
-      if (v === undefined || v === null) delete env[k];
-      else env[k] = String(v);
-    }
-  }
-  return env;
-}
-
-function forceKillTree(child) {
-  if (!child || !child.pid) return;
-  if (process.platform === "win32") {
-    try {
-      const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.unref();
-      return;
-    } catch {
-      // Fall through to child.kill.
-    }
-  }
-  try {
-    child.kill("SIGKILL");
-  } catch {
-    // Ignore kill race.
-  }
-}
-
 export class PiRpcAdapter {
   constructor({ id, cwd, config, options = {}, internal = {}, onEvent, onFileEdited }) {
     this.id = id;
@@ -342,8 +548,7 @@ export class PiRpcAdapter {
     this.detachStdout = null;
     this.pendingCommands = new Map();
     this.pendingUiRequests = new Map();
-    this.stderrChunks = [];
-    this.stderrBytes = 0;
+    this.stderrBuf = createStderrRingBuffer();
     this.closed = false;
     this.exited = false;
     this.exitPromise = null;
@@ -355,11 +560,11 @@ export class PiRpcAdapter {
     this.firstOutputTokenMs = null;
     this.turnStartMs = null;
     this.currentModel = null;
+    this.sessionName = null;
     this.toolMeta = new Map();
     this.pendingUserTexts = [];
     this.queuedDeliveries = [];
-    this.lastAssistantUsage = null;
-    this.baseTotals = this.#zeroTotals();
+    this.baseTotals = zeroUsageTotals({ costUsd: 0 });
   }
 
   async start() {
@@ -382,7 +587,7 @@ export class PiRpcAdapter {
         this.exited = true;
         this.#rejectAllPending(
           new Error(
-            `pi RPC exited (code=${code ?? "null"}, signal=${signal ?? "null"})${this.#formatStderrSuffix()}`
+            `pi RPC exited (code=${code ?? "null"}, signal=${signal ?? "null"})${this.stderrBuf.formatSuffix()}`
           )
         );
         if (!this.closed) {
@@ -390,7 +595,7 @@ export class PiRpcAdapter {
             type: "error",
             source: "pi-rpc",
             fatal: true,
-            message: `pi process exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${this.#formatStderrSuffix()}`,
+            message: `pi process exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${this.stderrBuf.formatSuffix()}`,
           });
         }
         resolve({ code, signal });
@@ -411,13 +616,7 @@ export class PiRpcAdapter {
     });
 
     child.stderr.on("data", (chunk) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      this.stderrChunks.push(buf);
-      this.stderrBytes += buf.length;
-      while (this.stderrBytes > MAX_STDERR_BYTES && this.stderrChunks.length > 0) {
-        const dropped = this.stderrChunks.shift();
-        this.stderrBytes -= dropped.length;
-      }
+      this.stderrBuf.push(chunk);
     });
 
     this.detachStdout = attachJsonlLineReader(child.stdout, (line) => {
@@ -426,6 +625,7 @@ export class PiRpcAdapter {
 
     const state = await this.#sendCommand("get_state", {}, 30000);
     this.currentModel = normalizeModelRef(state?.model);
+    this.sessionName = state?.sessionName ?? null;
     this.streaming = Boolean(state?.isStreaming);
 
     const [commandsRes, modelsRes, levelsRes, statsRes, messagesRes] = await Promise.allSettled([
@@ -576,6 +776,9 @@ export class PiRpcAdapter {
   async getState() {
     const state = await this.#sendCommand("get_state", {}, 15000);
     this.currentModel = normalizeModelRef(state?.model);
+    if (state?.sessionName !== undefined) {
+      this.sessionName = state.sessionName ?? null;
+    }
     this.streaming = Boolean(state?.isStreaming);
     return {
       ...state,
@@ -634,9 +837,60 @@ export class PiRpcAdapter {
     return res;
   }
 
+  async getTree() {
+    const res = await this.#sendCommand("get_tree", {}, 15000);
+    const leafId = res?.leafId ?? null;
+    const nodes = flattenPiTree(res?.tree, leafId);
+    return { leafId, nodes };
+  }
+
+  async navigateTree(targetId, options = {}) {
+    const id = typeof targetId === "string" ? targetId.trim() : "";
+    if (!id) throw new Error("targetId is required");
+
+    let editorText = null;
+    try {
+      const treeRes = await this.getTree();
+      const targetNode = treeRes.nodes.find((n) => n.id === id);
+      if (targetNode?.editorText) editorText = targetNode.editorText;
+    } catch {
+      // Proceed even if pre-lookup fails.
+    }
+
+    const payload = {
+      targetId: id,
+      summarize: Boolean(options?.summarize),
+      ...(typeof options?.customInstructions === "string" && options.customInstructions
+        ? { customInstructions: options.customInstructions }
+        : {}),
+      ...(typeof options?.label === "string" && options.label.trim()
+        ? { label: options.label.trim() }
+        : {}),
+    };
+    const promptRes = await this.#sendCommand(
+      "prompt",
+      { message: `/kelpie-navigate-tree ${JSON.stringify(payload)}` },
+      options?.summarize ? 120000 : 20000
+    );
+    if (promptRes?.disposition !== "handled") {
+      throw new Error(
+        "Tree navigation extension (kelpie-tree.ts) is not loaded in this pi session; start a new session or run /reload."
+      );
+    }
+    await this.#resetAfterSessionChange();
+    const afterTree = await this.#sendCommand("get_tree", {}, 15000).catch(() => null);
+    return {
+      cancelled: false,
+      leafId: afterTree?.leafId ?? null,
+      editorText,
+    };
+  }
+
   async setSessionName(name) {
-    const res = await this.#sendCommand("set_session_name", { name }, 10000);
-    this.onEvent({ type: "state_update", sessionName: String(name || "").trim() });
+    const trimmed = String(name || "").trim();
+    const res = await this.#sendCommand("set_session_name", { name: trimmed }, 10000);
+    this.sessionName = trimmed || null;
+    this.onEvent({ type: "state_update", sessionName: this.sessionName });
     return res;
   }
 
@@ -658,29 +912,23 @@ export class PiRpcAdapter {
       // Ignore already-closed stdin.
     }
 
-    const exitedGracefully = await this.#waitExit(2000);
+    const exitedGracefully = await waitForExit(this.exitPromise, this.exited, 2000);
     if (!exitedGracefully && !this.exited) {
       try {
         child.kill("SIGTERM");
       } catch {
         // Ignore kill race.
       }
-      const exitedAfterTerm = await this.#waitExit(750);
+      const exitedAfterTerm = await waitForExit(this.exitPromise, this.exited, 750);
       if (!exitedAfterTerm && !this.exited) {
         forceKillTree(child);
-        await this.#waitExit(1000);
+        await waitForExit(this.exitPromise, this.exited, 1000);
       }
     }
   }
 
   #mediaCtx() {
-    return {
-      cacheDir:
-        this.config?.mediaCacheDir ||
-        (this.config?.dataDir ? path.join(this.config.dataDir, "media-cache") : null),
-      appHome: this.config?.appHome || null,
-      cwd: this.cwd,
-    };
+    return buildMediaCtx(this.config, this.cwd);
   }
 
   async #sendUserCommand(type, payload, delivery, timeoutMs) {
@@ -723,7 +971,7 @@ export class PiRpcAdapter {
       return res;
     }
 
-    const token = hasContent ? { text, media, delivery, deferred: isSkill } : null;
+    const token = hasContent ? { text, media, delivery, deferred: isSkill, ts: Date.now() } : null;
     // Register before sending so fast message_start events arriving before the response do not duplicate.
     if (token) this.pendingUserTexts.push(token);
     let res;
@@ -756,17 +1004,6 @@ export class PiRpcAdapter {
     return res;
   }
 
-  #zeroTotals() {
-    return {
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-      totalTokens: 0,
-      costUsd: 0,
-    };
-  }
-
   #clearTransientState() {
     this.turnEpoch += 1;
     this.pendingUiRequests.clear();
@@ -776,9 +1013,8 @@ export class PiRpcAdapter {
     this.currentAssistantId = null;
     this.firstOutputTokenMs = null;
     this.turnStartMs = null;
-    this.lastAssistantUsage = null;
     this.streaming = false;
-    this.baseTotals = this.#zeroTotals();
+    this.baseTotals = zeroUsageTotals({ costUsd: 0 });
   }
 
   async #resetAfterSessionChange() {
@@ -793,6 +1029,7 @@ export class PiRpcAdapter {
     const state = stateRes.status === "fulfilled" ? stateRes.value : null;
     if (state) {
       this.currentModel = normalizeModelRef(state.model);
+      this.sessionName = state.sessionName ?? null;
       this.streaming = Boolean(state.isStreaming);
     }
 
@@ -856,7 +1093,7 @@ export class PiRpcAdapter {
     if (!this.proc || this.proc.stdin.destroyed) {
       throw new Error("pi RPC stdin is closed");
     }
-    this.proc.stdin.write(serializeJsonLine(record));
+    this.proc.stdin.write(`${JSON.stringify(record)}\n`);
   }
 
   #handleStdoutLine(line) {
@@ -974,6 +1211,7 @@ export class PiRpcAdapter {
         this.turnStartMs = null;
         this.currentAssistantId = null;
         this.firstOutputTokenMs = null;
+        this.pendingUserTexts = [];
         if (record.aborted || this.queuedDeliveries.length > 0) {
           this.queuedDeliveries = [];
           this.onEvent({ type: "queue_update", steering: [], followUp: [] });
@@ -993,7 +1231,6 @@ export class PiRpcAdapter {
         if (msg.role === "assistant") {
           this.currentAssistantId = `asst-${++this.messageSeq}`;
           this.firstOutputTokenMs = null;
-          this.lastAssistantUsage = null;
           this.onEvent({
             type: "message_start",
             role: "assistant",
@@ -1001,6 +1238,12 @@ export class PiRpcAdapter {
             model: msg.model || this.currentModel?.id || null,
           });
         } else if (msg.role === "user") {
+          const now = Date.now();
+          if (this.pendingUserTexts.length > 0) {
+            this.pendingUserTexts = this.pendingUserTexts.filter(
+              (entry) => now - (entry.ts || 0) <= PENDING_USER_TTL_MS
+            );
+          }
           const text = extractContentText(msg.content);
           const msgMedia = extractMediaFromContent(msg.content, this.#mediaCtx());
           const idx = this.pendingUserTexts.findIndex((entry) => pendingUserMatchesText(entry.text, text));
@@ -1057,7 +1300,6 @@ export class PiRpcAdapter {
           if (Number.isFinite(record.usage.output) && record.usage.output > 0 && this.firstOutputTokenMs === null) {
             this.firstOutputTokenMs = performance.now();
           }
-          this.lastAssistantUsage = record.usage;
           const liveUsage = this.#buildLiveUsage(record.usage);
           this.onEvent({ type: "usage_update", usage: liveUsage });
         }
@@ -1225,9 +1467,10 @@ export class PiRpcAdapter {
       }
 
       case "session_info_changed": {
+        this.sessionName = record.name ?? null;
         this.onEvent({
           type: "state_update",
-          sessionName: record.name ?? null,
+          sessionName: this.sessionName,
         });
         break;
       }
@@ -1431,27 +1674,4 @@ export class PiRpcAdapter {
     }
     this.pendingCommands.clear();
   }
-
-  #formatStderrSuffix() {
-    if (this.stderrChunks.length === 0) return "";
-    const text = Buffer.concat(this.stderrChunks).toString("utf8").trim();
-    if (!text) return "";
-    return ` | stderr: ${text.slice(-500)}`;
-  }
-
-  #waitExit(timeoutMs) {
-    if (!this.exitPromise || this.exited) return Promise.resolve(true);
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(false), timeoutMs);
-      if (typeof timer.unref === "function") timer.unref();
-      this.exitPromise.finally(() => {
-        clearTimeout(timer);
-        resolve(true);
-      });
-    });
-  }
-}
-
-export function createPiRpcAdapter(ctx) {
-  return new PiRpcAdapter(ctx);
 }

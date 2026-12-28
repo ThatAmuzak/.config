@@ -1,5 +1,3 @@
-export const PROTOCOL_VERSION = 1;
-
 export const DEFAULT_CAPABILITIES = Object.freeze({
   streamsThinking: false,
   supportsSteer: false,
@@ -11,6 +9,7 @@ export const DEFAULT_CAPABILITIES = Object.freeze({
   nativeDiffs: false,
   supportsModelSwitch: false,
   supportsEffortCycle: false,
+  supportsTree: false,
 });
 
 export function normalizeCapabilities(partial = {}) {

@@ -24,7 +24,11 @@ function pushUserItemReconcilingSkill(items, userItem) {
         if (merged.delivery === undefined && prev.delivery !== undefined) {
           merged.delivery = prev.delivery;
         }
-        if ((!Array.isArray(merged.media) || merged.media.length === 0) && Array.isArray(prev.media) && prev.media.length > 0) {
+        if (
+          (!Array.isArray(merged.media) || merged.media.length === 0) &&
+          Array.isArray(prev.media) &&
+          prev.media.length > 0
+        ) {
           merged.media = prev.media;
         }
         items[items.length - 1] = merged;
@@ -73,8 +77,12 @@ export function createTimelineState() {
       harness: "",
       cwd: "",
       terminalId: "",
+      space: null,
+      spaceName: null,
+      isSubagent: false,
       sessionName: null,
       nativeSessionId: null,
+      sessionFile: null,
       status: "connecting",
       streaming: false,
       compacting: false,
@@ -112,6 +120,47 @@ function rebuildIndexes(state) {
   }
 }
 
+let nextItemRev = 1;
+function bumpRev(item) {
+  if (item && typeof item === "object") item._rev = nextItemRev++;
+  return item;
+}
+
+function syncAssistantBlockText(item, type, singleBlock) {
+  let count = 0;
+  for (let i = 0; i < item.blocks.length; i++) {
+    if (item.blocks[i]?.type === type) count += 1;
+  }
+  if (count === 1 && singleBlock) {
+    if (type === "text") item.text = singleBlock.text;
+    else item.thinking = singleBlock.text;
+    return;
+  }
+  const sep = type === "thinking" ? "\n" : "";
+  let out = "";
+  let first = true;
+  for (let i = 0; i < item.blocks.length; i++) {
+    const b = item.blocks[i];
+    if (b?.type !== type) continue;
+    if (!first && sep) out += sep;
+    out += b.text;
+    first = false;
+  }
+  if (type === "text") item.text = out;
+  else item.thinking = out;
+}
+
+function hydrateItems(state, rawItems) {
+  state.items = [];
+  for (const raw of rawItems) {
+    if (!raw) continue;
+    const item = bumpRev({ ...raw });
+    if (item.role === "user") pushUserItemReconcilingSkill(state.items, item);
+    else state.items.push(item);
+  }
+  rebuildIndexes(state);
+}
+
 export function applySnapshot(state, snapshot) {
   if (!snapshot || typeof snapshot !== "object") return;
   if (snapshot.session) {
@@ -123,14 +172,8 @@ export function applySnapshot(state, snapshot) {
       queue: snapshot.session.queue || { steering: [], followUp: [] },
     };
   }
-  const rawItems = Array.isArray(snapshot.timeline) ? snapshot.timeline.map((it) => ({ ...it })) : [];
-  state.items = [];
-  for (const it of rawItems) {
-    if (it && it.role === "user") pushUserItemReconcilingSkill(state.items, it);
-    else state.items.push(it);
-  }
+  hydrateItems(state, Array.isArray(snapshot.timeline) ? snapshot.timeline : []);
   state.seq = Number.isInteger(snapshot.seq) ? snapshot.seq : 0;
-  rebuildIndexes(state);
   if (Array.isArray(snapshot.events)) {
     for (const ev of snapshot.events) applyEvent(state, ev);
   }
@@ -140,7 +183,7 @@ function ensureAssistant(state, messageId, ts) {
   const id = messageId || state.activeAssistantId || `assistant-${state.seq}`;
   let item = state.assistantById.get(id);
   if (!item) {
-    item = {
+    item = bumpRev({
       id,
       role: "assistant",
       blocks: [],
@@ -149,7 +192,7 @@ function ensureAssistant(state, messageId, ts) {
       done: false,
       stopReason: null,
       ts: ts ?? Date.now(),
-    };
+    });
     state.assistantById.set(id, item);
     state.items.push(item);
   }
@@ -157,16 +200,45 @@ function ensureAssistant(state, messageId, ts) {
   return item;
 }
 
+function ensureTool(state, id, event) {
+  let item = state.toolById.get(id);
+  if (!item) {
+    item = bumpRev({
+      id,
+      role: "tool",
+      toolCallId: id,
+      toolName: event.toolName || "tool",
+      args: event.args ?? {},
+      status: "running",
+      output: "",
+      diffs: Array.isArray(event.diffs) ? event.diffs : [],
+      isError: false,
+      exitCode: null,
+      durationMs: null,
+      filePath: event.filePath ?? null,
+      startedAt: event.ts ?? Date.now(),
+      ts: event.ts ?? Date.now(),
+    });
+    state.toolById.set(id, item);
+    state.items.push(item);
+  }
+  return item;
+}
+
 function finalizeActiveAssistant(state) {
   if (state.activeAssistantId) {
     const active = state.assistantById.get(state.activeAssistantId);
-    if (active) active.done = true;
+    if (active && !active.done) {
+      active.done = true;
+      bumpRev(active);
+    }
     state.activeAssistantId = null;
   }
   for (let i = state.items.length - 1; i >= 0; i--) {
     const item = state.items[i];
     if (item && item.role === "assistant" && !item.done) {
       item.done = true;
+      bumpRev(item);
     }
   }
 }
@@ -182,30 +254,51 @@ function ensureBlock(item, idx, type) {
 }
 
 function mergeUsage(meta, patch) {
+  if (!patch || typeof patch !== "object") return;
   const next = { ...meta.usage };
-  for (const [k, v] of Object.entries(patch || {})) {
+  for (const [k, v] of Object.entries(patch)) {
     if (v !== undefined) next[k] = v;
   }
   if (
-    Number.isFinite(next.contextTokens) &&
-    next.contextTokens > 0 &&
-    Number.isFinite(next.contextWindow) &&
-    next.contextWindow > 0
+    patch.inputTokens !== undefined ||
+    patch.cacheReadTokens !== undefined ||
+    patch.cacheWriteTokens !== undefined
   ) {
-    next.contextPercent = Math.max(0, Math.min(100, (next.contextTokens / next.contextWindow) * 100));
+    const inp = Number.isFinite(next.inputTokens) ? Math.max(0, next.inputTokens) : 0;
+    const read = Number.isFinite(next.cacheReadTokens) ? Math.max(0, next.cacheReadTokens) : 0;
+    const write = Number.isFinite(next.cacheWriteTokens) ? Math.max(0, next.cacheWriteTokens) : 0;
+    const denom = inp + read + write;
+    if (denom > 0) next.cacheHitRate = read / denom;
+  }
+  if (patch.contextTokens !== undefined || patch.contextWindow !== undefined) {
+    if (
+      Number.isFinite(next.contextTokens) &&
+      next.contextTokens > 0 &&
+      Number.isFinite(next.contextWindow) &&
+      next.contextWindow > 0
+    ) {
+      next.contextPercent = Math.max(0, Math.min(100, (next.contextTokens / next.contextWindow) * 100));
+    } else if (patch.contextTokens === null) {
+      next.contextPercent = null;
+    }
   }
   meta.usage = next;
 }
 
 export function applyEvent(state, event) {
-  if (!event || typeof event !== "object") return { changed: false, fileEdited: false, turnCompleted: false };
+  if (!event || typeof event !== "object") {
+    return { changed: false, fileEdited: false, turnCompleted: false, sessionReset: false };
+  }
   if (Number.isInteger(event.seq)) {
-    if (event.seq <= state.seq) return { changed: false, fileEdited: false, turnCompleted: false };
+    if (event.seq <= state.seq) {
+      return { changed: false, fileEdited: false, turnCompleted: false, sessionReset: false };
+    }
     state.seq = event.seq;
   }
 
   let fileEdited = false;
   let turnCompleted = false;
+  let sessionReset = false;
   const meta = state.meta;
 
   switch (event.type) {
@@ -217,22 +310,28 @@ export function applyEvent(state, event) {
       meta.status = "idle";
       if (event.capabilities) meta.capabilities = { ...DEFAULT_CAPABILITIES, ...event.capabilities };
       if (event.nativeSessionId !== undefined) meta.nativeSessionId = event.nativeSessionId;
-      if (event.sessionName !== undefined) meta.sessionName = event.sessionName;
+      if (event.sessionFile !== undefined) meta.sessionFile = event.sessionFile;
+      if (event.sessionName !== undefined) {
+        if (event.sessionName !== null || !meta.isSubagent || !meta.sessionName) {
+          meta.sessionName = event.sessionName;
+        }
+      }
       if (event.model !== undefined) meta.model = event.model;
       if (event.thinkingLevel !== undefined) meta.thinkingLevel = event.thinkingLevel;
       if (Array.isArray(event.availableModels)) meta.availableModels = event.availableModels;
       if (Array.isArray(event.availableThinkingLevels)) meta.availableThinkingLevels = event.availableThinkingLevels;
       if (Array.isArray(event.commands)) meta.commands = event.commands;
       if (event.startupContext !== undefined) meta.startupContext = event.startupContext;
+      if (Array.isArray(event.history) && event.history.length > 0 && state.items.length === 0) {
+        hydrateItems(state, event.history);
+      }
       if (event.usage) mergeUsage(meta, event.usage);
       break;
     }
 
     case "session_reset": {
-      state.items = Array.isArray(event.history) && event.history.length > 0
-        ? event.history.map((it) => ({ ...it }))
-        : [];
-      rebuildIndexes(state);
+      sessionReset = true;
+      hydrateItems(state, Array.isArray(event.history) ? event.history : []);
       meta.status = "idle";
       meta.streaming = false;
       meta.compacting = false;
@@ -261,7 +360,17 @@ export function applyEvent(state, event) {
       if (event.compacting !== undefined) meta.compacting = Boolean(event.compacting);
       if (event.model !== undefined) meta.model = event.model;
       if (event.thinkingLevel !== undefined) meta.thinkingLevel = event.thinkingLevel;
+      if (event.sessionFile !== undefined) meta.sessionFile = event.sessionFile;
+      if (event.nativeSessionId !== undefined) meta.nativeSessionId = event.nativeSessionId;
       if (event.sessionName !== undefined) meta.sessionName = event.sessionName;
+      if (event.space !== undefined) {
+        const prevSpace = meta.space;
+        meta.space = event.space;
+        if (event.spaceName === undefined && event.space !== prevSpace) {
+          meta.spaceName = null;
+        }
+      }
+      if (event.spaceName !== undefined) meta.spaceName = event.spaceName;
       if (Array.isArray(event.availableModels)) meta.availableModels = event.availableModels;
       if (Array.isArray(event.availableThinkingLevels)) meta.availableThinkingLevels = event.availableThinkingLevels;
       if (event.startupContext !== undefined) meta.startupContext = event.startupContext;
@@ -284,13 +393,13 @@ export function applyEvent(state, event) {
     }
 
     case "user_message": {
-      const userItem = {
+      const userItem = bumpRev({
         id: event.messageId || `user-${state.seq}`,
         role: "user",
         text: event.text ?? "",
         delivery: event.delivery ?? "prompt",
         ts: event.ts ?? Date.now(),
-      };
+      });
       if (Array.isArray(event.media) && event.media.length > 0) {
         userItem.media = event.media;
       }
@@ -301,19 +410,22 @@ export function applyEvent(state, event) {
     case "message_start": {
       if (event.role === "assistant") {
         const item = ensureAssistant(state, event.messageId, event.ts);
-        if (event.model) item.model = event.model;
+        if (event.model) {
+          item.model = event.model;
+          bumpRev(item);
+        }
       } else if (event.role === "user") {
         const existing = event.messageId
           ? state.items.find((it) => it.role === "user" && it.id === event.messageId)
           : null;
         const hasMedia = Array.isArray(event.media) && event.media.length > 0;
         if (!existing && (typeof event.text === "string" || hasMedia)) {
-          const userItem = {
+          const userItem = bumpRev({
             id: event.messageId || `user-${state.seq}`,
             role: "user",
             text: event.text ?? "",
             ts: event.ts ?? Date.now(),
-          };
+          });
           if (hasMedia) userItem.media = event.media;
           pushUserItemReconcilingSkill(state.items, userItem);
         }
@@ -326,7 +438,8 @@ export function applyEvent(state, event) {
       const idx = Number.isInteger(event.contentIndex) ? event.contentIndex : 0;
       const block = ensureBlock(item, idx, "text");
       block.text += event.delta ?? "";
-      item.text = item.blocks.filter((b) => b.type === "text").map((b) => b.text).join("");
+      syncAssistantBlockText(item, "text", block);
+      bumpRev(item);
       break;
     }
 
@@ -335,7 +448,8 @@ export function applyEvent(state, event) {
       const idx = Number.isInteger(event.contentIndex) ? event.contentIndex : 0;
       const block = ensureBlock(item, idx, "thinking");
       block.text += event.delta ?? "";
-      item.thinking = item.blocks.filter((b) => b.type === "thinking").map((b) => b.text).join("\n");
+      syncAssistantBlockText(item, "thinking", block);
+      bumpRev(item);
       break;
     }
 
@@ -350,8 +464,8 @@ export function applyEvent(state, event) {
               ? { type: b.type || b.media.kind || "media", media: b.media }
               : { type: b.type, text: b.text ?? "" }
           );
-          item.thinking = item.blocks.filter((b) => b.type === "thinking").map((b) => b.text).join("\n");
-          item.text = item.blocks.filter((b) => b.type === "text").map((b) => b.text).join("");
+          syncAssistantBlockText(item, "thinking", null);
+          syncAssistantBlockText(item, "text", null);
         } else {
           if (typeof event.thinking === "string") item.thinking = event.thinking;
           if (typeof event.text === "string") item.text = event.text;
@@ -365,6 +479,7 @@ export function applyEvent(state, event) {
         }
         if (event.errorMessage) item.errorMessage = event.errorMessage;
         if (event.usage) mergeUsage(meta, event.usage);
+        bumpRev(item);
         state.activeAssistantId = null;
       }
       break;
@@ -372,60 +487,20 @@ export function applyEvent(state, event) {
 
     case "tool_start": {
       const id = event.toolCallId || `tool-${state.seq}`;
-      let item = state.toolById.get(id);
-      if (!item) {
-        item = {
-          id,
-          role: "tool",
-          toolCallId: id,
-          toolName: event.toolName || "tool",
-          args: event.args ?? {},
-          status: "running",
-          output: "",
-          diffs: Array.isArray(event.diffs) ? event.diffs : [],
-          isError: false,
-          exitCode: null,
-          durationMs: null,
-          filePath: event.filePath ?? null,
-          startedAt: event.ts ?? Date.now(),
-          ts: event.ts ?? Date.now(),
-        };
-        state.toolById.set(id, item);
-        state.items.push(item);
-      } else {
-        item.toolName = event.toolName || item.toolName;
-        item.args = event.args ?? item.args;
-        item.status = "running";
-        if (Array.isArray(event.diffs)) item.diffs = event.diffs;
-        if (event.filePath) item.filePath = event.filePath;
-      }
+      const item = ensureTool(state, id, event);
+      item.toolName = event.toolName || item.toolName;
+      item.args = event.args ?? item.args;
+      item.status = "running";
+      if (Array.isArray(event.diffs)) item.diffs = event.diffs;
+      if (event.filePath) item.filePath = event.filePath;
+      bumpRev(item);
       break;
     }
 
     case "tool_update": {
       const id = event.toolCallId;
       if (id) {
-        let item = state.toolById.get(id);
-        if (!item) {
-          item = {
-            id,
-            role: "tool",
-            toolCallId: id,
-            toolName: event.toolName || "tool",
-            args: event.args ?? {},
-            status: "running",
-            output: "",
-            diffs: [],
-            isError: false,
-            exitCode: null,
-            durationMs: null,
-            filePath: event.filePath ?? null,
-            startedAt: event.ts ?? Date.now(),
-            ts: event.ts ?? Date.now(),
-          };
-          state.toolById.set(id, item);
-          state.items.push(item);
-        }
+        const item = ensureTool(state, id, event);
         if (event.args !== undefined) item.args = event.args;
         if (typeof event.partialOutput === "string") item.output = event.partialOutput;
         else if (typeof event.output === "string") item.output = event.output;
@@ -433,6 +508,7 @@ export function applyEvent(state, event) {
         if (Array.isArray(event.media) && event.media.length > 0) item.media = event.media;
         if (Number.isInteger(event.exitCode)) item.exitCode = event.exitCode;
         if (event.filePath) item.filePath = event.filePath;
+        bumpRev(item);
       }
       break;
     }
@@ -440,27 +516,7 @@ export function applyEvent(state, event) {
     case "tool_done":
     case "tool_error": {
       const id = event.toolCallId || `tool-${state.seq}`;
-      let item = state.toolById.get(id);
-      if (!item) {
-        item = {
-          id,
-          role: "tool",
-          toolCallId: id,
-          toolName: event.toolName || "tool",
-          args: event.args ?? {},
-          status: "running",
-          output: "",
-          diffs: [],
-          isError: false,
-          exitCode: null,
-          durationMs: null,
-          filePath: event.filePath ?? null,
-          startedAt: event.ts ?? Date.now(),
-          ts: event.ts ?? Date.now(),
-        };
-        state.toolById.set(id, item);
-        state.items.push(item);
-      }
+      const item = ensureTool(state, id, event);
       item.status = event.type === "tool_error" ? "error" : "done";
       item.isError = event.type === "tool_error";
       if (event.args !== undefined) item.args = event.args;
@@ -471,6 +527,7 @@ export function applyEvent(state, event) {
       if (Number.isFinite(event.durationMs)) item.durationMs = event.durationMs;
       if (event.filePath) item.filePath = event.filePath;
       item.completedAt = event.ts ?? Date.now();
+      bumpRev(item);
       if (item.diffs.length > 0 || (item.filePath && /edit|write|replace|create/i.test(item.toolName))) {
         fileEdited = true;
       }
@@ -524,23 +581,27 @@ export function applyEvent(state, event) {
     }
 
     case "notice": {
-      state.items.push({
-        id: `notice-${state.seq}`,
-        role: "notice",
-        level: event.level || "info",
-        text: event.message || event.text || "",
-        ts: event.ts ?? Date.now(),
-      });
+      state.items.push(
+        bumpRev({
+          id: `notice-${state.seq}`,
+          role: "notice",
+          level: event.level || "info",
+          text: event.message || event.text || "",
+          ts: event.ts ?? Date.now(),
+        })
+      );
       break;
     }
 
     case "error": {
-      state.items.push({
-        id: `error-${state.seq}`,
-        role: "error",
-        text: event.message || event.error || "Unknown error",
-        ts: event.ts ?? Date.now(),
-      });
+      state.items.push(
+        bumpRev({
+          id: `error-${state.seq}`,
+          role: "error",
+          text: event.message || event.error || "Unknown error",
+          ts: event.ts ?? Date.now(),
+        })
+      );
       if (event.fatal) {
         meta.streaming = false;
         meta.queue = { steering: [], followUp: [] };
@@ -560,8 +621,8 @@ export function applyEvent(state, event) {
     }
 
     default:
-      return { changed: false, fileEdited: false, turnCompleted: false };
+      return { changed: false, fileEdited: false, turnCompleted: false, sessionReset: false };
   }
 
-  return { changed: true, fileEdited, turnCompleted };
+  return { changed: true, fileEdited, turnCompleted, sessionReset };
 }

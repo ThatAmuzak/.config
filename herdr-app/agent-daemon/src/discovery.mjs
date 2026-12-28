@@ -36,8 +36,12 @@ function resolveRealSafe(p) {
   }
 }
 
-function isInsideDir(candidate, parent) {
-  const realParent = resolveRealSafe(parent);
+const WORKSPACE_FILES_CACHE_TTL_MS = 5000;
+const WORKSPACE_FILES_CACHE_MAX = 16;
+const workspaceFilesCache = new Map();
+
+function isInsideDir(candidate, parent, preResolvedParent = null) {
+  const realParent = preResolvedParent || resolveRealSafe(parent);
   const realCandidate = resolveRealSafe(candidate);
   const rel = path.relative(realParent, realCandidate);
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
@@ -239,11 +243,12 @@ export function listPiConversations({ piDir, cwd, limit = DEFAULT_CONVERSATION_L
     return [];
   }
 
+  const realSessionsRoot = resolveRealSafe(sessionsRoot);
   const matchedDirs = [];
   for (const entry of dirEntries) {
     if (!entry.isDirectory()) continue;
     const fullDir = path.resolve(sessionsRoot, entry.name);
-    if (!isInsideDir(fullDir, sessionsRoot)) continue;
+    if (!isInsideDir(fullDir, sessionsRoot, realSessionsRoot)) continue;
     if (!candidates || candidates.has(entry.name.toLowerCase())) {
       matchedDirs.push(fullDir);
     }
@@ -254,7 +259,7 @@ export function listPiConversations({ piDir, cwd, limit = DEFAULT_CONVERSATION_L
     for (const entry of dirEntries) {
       if (!entry.isDirectory()) continue;
       const fullDir = path.resolve(sessionsRoot, entry.name);
-      if (!isInsideDir(fullDir, sessionsRoot)) continue;
+      if (!isInsideDir(fullDir, sessionsRoot, realSessionsRoot)) continue;
       try {
         const firstJsonl = fs.readdirSync(fullDir).find((n) => n.endsWith(".jsonl"));
         if (!firstJsonl) continue;
@@ -281,7 +286,7 @@ export function listPiConversations({ piDir, cwd, limit = DEFAULT_CONVERSATION_L
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
       const fullPath = path.resolve(dir, entry.name);
-      if (!isInsideDir(fullPath, sessionsRoot)) continue;
+      if (!isInsideDir(fullPath, sessionsRoot, realSessionsRoot)) continue;
       let mtimeMs = 0;
       try {
         mtimeMs = fs.statSync(fullPath).mtimeMs;
@@ -349,10 +354,11 @@ export function listRecentWorkspaces({ piDir, sessions = [], limit = 50 } = {}) 
       } catch {
         dirEntries = [];
       }
+      const realSessionsRoot = resolveRealSafe(sessionsRoot);
       for (const entry of dirEntries) {
         if (!entry.isDirectory()) continue;
         const fullDir = path.resolve(sessionsRoot, entry.name);
-        if (!isInsideDir(fullDir, sessionsRoot)) continue;
+        if (!isInsideDir(fullDir, sessionsRoot, realSessionsRoot)) continue;
         let files;
         try {
           files = fs.readdirSync(fullDir, { withFileTypes: true });
@@ -364,7 +370,7 @@ export function listRecentWorkspaces({ piDir, sessions = [], limit = 50 } = {}) 
         for (const f of files) {
           if (!f.isFile() || !f.name.endsWith(".jsonl")) continue;
           const fullPath = path.resolve(fullDir, f.name);
-          if (!isInsideDir(fullPath, sessionsRoot)) continue;
+          if (!isInsideDir(fullPath, sessionsRoot, realSessionsRoot)) continue;
           try {
             const st = fs.statSync(fullPath);
             if (st.mtimeMs >= newestMtime) {
@@ -474,24 +480,38 @@ export async function listWorkspaceFiles({ cwd, query = "", limit = DEFAULT_FILE
   }
 
   const maxItems = Math.max(1, Math.min(MAX_FILE_LIMIT, Number.isInteger(limit) ? limit : DEFAULT_FILE_LIMIT));
-  let allFiles = await runCommandLines(
-    "rg",
-    ["--files", "--hidden", "--glob", "!.git", "--glob", "!node_modules"],
-    resolved
-  );
-  if (!allFiles) {
-    allFiles = await runCommandLines(
-      "git",
-      ["--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "--cached", "--others", "--exclude-standard"],
+  const cacheKey = normalizePathForCompare(resolved);
+  const now = Date.now();
+  const cached = workspaceFilesCache.get(cacheKey);
+  let bounded;
+  let truncated;
+  if (cached && now - cached.at < WORKSPACE_FILES_CACHE_TTL_MS && cached.mtimeMs === stat.mtimeMs) {
+    bounded = cached.bounded;
+    truncated = cached.truncated;
+  } else {
+    let allFiles = await runCommandLines(
+      "rg",
+      ["--files", "--hidden", "--glob", "!.git", "--glob", "!node_modules"],
       resolved
     );
+    if (!allFiles) {
+      allFiles = await runCommandLines(
+        "git",
+        ["--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "--cached", "--others", "--exclude-standard"],
+        resolved
+      );
+    }
+    if (!allFiles) {
+      allFiles = walkFilesFallback(resolved, MAX_SCAN_FILES);
+    }
+    truncated = allFiles.length > MAX_SCAN_FILES;
+    bounded = truncated ? allFiles.slice(0, MAX_SCAN_FILES) : allFiles;
+    if (workspaceFilesCache.size >= WORKSPACE_FILES_CACHE_MAX) {
+      const oldestKey = workspaceFilesCache.keys().next().value;
+      if (oldestKey !== undefined) workspaceFilesCache.delete(oldestKey);
+    }
+    workspaceFilesCache.set(cacheKey, { at: now, mtimeMs: stat.mtimeMs, bounded, truncated });
   }
-  if (!allFiles) {
-    allFiles = walkFilesFallback(resolved, MAX_SCAN_FILES);
-  }
-
-  const truncated = allFiles.length > MAX_SCAN_FILES;
-  const bounded = truncated ? allFiles.slice(0, MAX_SCAN_FILES) : allFiles;
   const q = String(query || "").trim();
   const files = q
     ? fuzzyFilter(bounded, q, (p) => p, maxItems)

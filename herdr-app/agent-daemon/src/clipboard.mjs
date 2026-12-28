@@ -3,29 +3,23 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { resolveLocalMediaFile } from "./media.mjs";
+import {
+  inferMediaKind,
+  inferMimeType,
+  pruneMediaCache,
+  resolveLocalMediaFile,
+} from "./media.mjs";
 
 const execFileAsync = promisify(execFile);
-
-const IMAGE_MIME_BY_EXT = Object.freeze({
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".bmp": "image/bmp",
-});
-
-const VIDEO_EXTS = new Set([".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"]);
-const AUDIO_EXTS = new Set([".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".flac"]);
 const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024;
 
 function classifyFileKind(filePath) {
   const ext = path.extname(String(filePath || "")).toLowerCase();
-  if (IMAGE_MIME_BY_EXT[ext]) return { kind: "image", mimeType: IMAGE_MIME_BY_EXT[ext] };
-  if (VIDEO_EXTS.has(ext)) return { kind: "video", mimeType: `video/${ext.slice(1)}` };
-  if (AUDIO_EXTS.has(ext)) return { kind: "audio", mimeType: `audio/${ext.slice(1)}` };
   if (ext === ".pdf") return { kind: "pdf", mimeType: "application/pdf" };
+  const mediaKind = inferMediaKind("", filePath);
+  if (mediaKind) {
+    return { kind: mediaKind, mimeType: inferMimeType("", filePath, mediaKind) };
+  }
   return { kind: "file", mimeType: "application/octet-stream" };
 }
 
@@ -175,6 +169,7 @@ if ([System.Windows.Forms.Clipboard]::ContainsText()) {
 
   if (parsed.kind === "image" && typeof parsed.path === "string" && fs.existsSync(parsed.path)) {
     const item = await describeAttachmentFile(parsed.path, { cacheDir: targetDir, appHome });
+    pruneMediaCache(targetDir);
     return { kind: "attachments", items: item ? [item] : [] };
   }
 

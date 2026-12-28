@@ -5,7 +5,107 @@ import { agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrd
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
 const sections = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
+const KELPIE_MOD = "kelpie";
+const KELPIE_ICON_PATH = "mods/kelpie/assets/kelpie.png";
+const SHARED_KELPIE_PANES_KEY = "kelpie.panes";
+const SHARED_KELPIE_SESSIONS_KEY = "kelpie.sessions";
 export const groupedBySpace = () => shared("agents.sort") === "grouped";
+
+function kelpieHarnessName(harness) {
+  const h = String(harness || "").trim().toLowerCase();
+  if (h === "agy") return "Kelpie-Agy";
+  if (h === "pi") return "Kelpie-Pi";
+  return "Kelpie";
+}
+
+function normalizeKelpieStatus(rawStatus, address, focusedPane, kelpieDone) {
+  const s = String(rawStatus || "").trim().toLowerCase();
+  if (s === "working" || s === "starting" || s === "connecting" || s === "reconnecting") return "working";
+  if (s === "blocked" || s === "error") return "blocked";
+  if (s === "done") return "done";
+  if (kelpieDone?.has(address) && !focusedPane) return "done";
+  return "idle";
+}
+
+function readKelpiePins() {
+  try {
+    const raw = JSON.parse(localStorage.getItem("kelpie.pinned") ?? "{}");
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch { return {}; }
+}
+
+function saveKelpiePins(pins) {
+  localStorage.setItem("kelpie.pinned", JSON.stringify(pins));
+}
+
+export function kelpieAgents(kelpieDone = null) {
+  const allPanes = panes();
+  const kelpiePanes = allPanes.filter(p => p.mod === KELPIE_MOD);
+  if (!kelpiePanes.length) return [];
+
+  const metaMap = shared(SHARED_KELPIE_PANES_KEY);
+  const sessMap = shared(SHARED_KELPIE_SESSIONS_KEY);
+  const pins = readKelpiePins();
+  const tabLoc = new Map();
+  for (const sp of spaces()) {
+    const tabs = sp.tabs ?? [];
+    for (let i = 0; i < tabs.length; i += 1) {
+      tabLoc.set(tabs[i].id, {
+        space: sp.id,
+        space_name: sp.name || "",
+        tab_name: tabs[i].name || "",
+        tab_index: i,
+      });
+    }
+  }
+
+  const byAddress = new Map();
+  for (const p of kelpiePanes) {
+    const meta = metaMap && typeof metaMap === "object" ? metaMap[p.pane] : null;
+    const sess = sessMap && typeof sessMap === "object" ? sessMap[p.pane] : null;
+    const harness = String(meta?.harness || sess?.harness || "").trim().toLowerCase();
+    const programName = kelpieHarnessName(harness);
+    const address = String(meta?.sessionId || sess?.sessionId || `kelpie:${p.pane}`);
+    const loc = tabLoc.get(p.tab);
+    const status = normalizeKelpieStatus(meta?.status, address, Boolean(p.focused), kelpieDone);
+    const entry = {
+      address,
+      pane: p.pane,
+      space: loc?.space ?? "",
+      space_name: loc?.space_name ?? "",
+      tab: p.tab,
+      tab_index: loc?.tab_index ?? 0,
+      tab_name: loc?.tab_name ?? "",
+      focused: Boolean(p.focused),
+      status,
+      since: null,
+      app: harness ? `kelpie-${harness}` : "kelpie",
+      program: {
+        key: harness ? `kelpie-${harness}` : "kelpie",
+        name: programName,
+        icon: KELPIE_ICON_PATH,
+        tint: false,
+        agent: true,
+      },
+      title: meta?.sessionName || p.name || programName,
+      pane_name: p.name || null,
+      seq: Number(meta?.updatedAt || sess?.updatedAt || 0),
+      pinned: Boolean(pins[address]),
+      parent: meta?.parent || null,
+      isSubagent: Boolean(meta?.isSubagent),
+      isKelpie: true,
+    };
+    const prev = byAddress.get(address);
+    if (!prev || (!prev.focused && entry.focused) || entry.seq > prev.seq) {
+      byAddress.set(address, entry);
+    }
+  }
+  return [...byAddress.values()];
+}
+
+export function allAgents(kelpieDone = null) {
+  return [...agents(), ...kelpieAgents(kelpieDone)];
+}
 
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
@@ -25,12 +125,21 @@ function labelsFor(list) {
   for (const a of list) {
     const tab = tabs.get(a.tab);
     const many = counts.get(a.tab) > 1;
-    const lead = many ? a : leads.get(a.tab);
-    const program = lead?.program?.name;
-    const live = clean(lead?.title);
-    const path = /^[~/]|^[A-Za-z]:\\/.test((lead?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-    const telling = live && live !== (lead?.terminal ?? lead?.address) && live !== program && !path && !live.includes("@") && live.toLowerCase() !== lead?.program?.key;
-    const label = tab ? ((tab.name === program || !tab.named || many) && telling ? live : tab.name) : a.title || a.program?.name || "";
+    let label;
+    if (a.isKelpie) {
+      const hasCustomTab = Boolean(tab?.named && tab.name && !/^\d+$/.test(tab.name) && tab.name !== a.program?.name);
+      const rawTitle = String(a.title ?? "").trim();
+      label = (!many && hasCustomTab && (!rawTitle || rawTitle === a.program?.name))
+        ? tab.name
+        : (rawTitle || (hasCustomTab ? tab.name : a.program?.name) || "");
+    } else {
+      const lead = many ? a : leads.get(a.tab);
+      const program = lead?.program?.name;
+      const live = clean(lead?.title);
+      const path = /^[~/]|^[A-Za-z]:\\/.test((lead?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+      const telling = live && live !== (lead?.terminal ?? lead?.address) && live !== program && !path && !live.includes("@") && live.toLowerCase() !== lead?.program?.key;
+      label = tab ? ((tab.name === program || !tab.named || many) && telling ? live : tab.name) : a.title || a.program?.name || "";
+    }
     const detail = /^\d+$/.test(label) ? null : label;
     const key = JSON.stringify([a.space_name, detail]);
     seen.set(key, (seen.get(key) ?? 0) + 1);
@@ -54,7 +163,7 @@ function appIcon(program, size, t) {
   if (!program?.icon) return null;
   return program.tint
     ? svg(program.icon).size(size).flex_none().text_color(t.foreground)
-    : image(program.icon).size(size).flex_none();
+    : image(program.icon).size(size).rounded(3).flex_none();
 }
 
 function mark(t, status, compact = false) {
@@ -85,11 +194,13 @@ export class AgentList {
     this.pendingPins = new Map();
     this.writingPins = new Set();
     this.restoringPins = new Set();
+    this.kelpieDone = new Set();
+    this.kelpiePrev = new Map();
     try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
     catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
 
-    if (persist) cx.timer.every(30000, cx => { if (window()?.visible && agents().length) cx.notify(); });
+    if (persist) cx.timer.every(30000, cx => { if (window()?.visible && allAgents(this.kelpieDone).length) cx.notify(); });
   }
 
   restorePins(all) {
@@ -118,6 +229,15 @@ export class AgentList {
   }
 
   togglePin(agent, cx) {
+    if (agent.isKelpie) {
+      const pins = readKelpiePins();
+      if (pins[agent.address]) delete pins[agent.address];
+      else pins[agent.address] = true;
+      saveKelpiePins(pins);
+      this.hovered = null;
+      cx.notify();
+      return;
+    }
     const request = this.pendingPins.get(agent.address);
     this.writePin(agent.address, !(request?.visible ? request.pinned : agent.pinned), cx);
   }
@@ -199,13 +319,16 @@ export class AgentList {
     return h_flex().id(`agent-${a.address}`).h(30).px(8).gap(7).rounded(7).flex_none().items_center()
       .when(a.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
-      .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))
+      .tooltip([a.space_name, a.isKelpie ? a.program?.name : null, detail && detail !== a.program?.name ? detail : null, machine].filter(Boolean).join(" · "))
       .on_hover((over, cx) => {
         if (over) this.hovered = a.address;
         else if (this.hovered === a.address) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .on_click(() => {
+        run("pane.focus", { pane: a.pane });
+        if (a.isKelpie) run("kelpie.focus");
+      })
       .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
         .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
       .child(h_flex().flex_1().min_w(0).items_center().gap(5)
@@ -236,7 +359,14 @@ export class AgentList {
     const pic = appIcon(k.program, 14, t);
     return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-      .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
+      .on_click(() => {
+        if (k.isKelpie && k.pane) {
+          run("pane.focus", { pane: k.pane });
+          run("kelpie.focus");
+        } else {
+          run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address });
+        }
+      })
       .children(lines.map(line => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(line), el => el.border_l(1.5).border_color(t.input))
         .when(line === "└" || line === "├", el => el.border_b(1.5).rounded_bl(6))))
@@ -245,10 +375,33 @@ export class AgentList {
       .child(mark(t, status, byPriority));
   }
 
+  syncKelpieDone(kelpieList) {
+    const live = new Set();
+    for (const a of kelpieList) {
+      live.add(a.address);
+      const prev = this.kelpiePrev.get(a.address);
+      if (a.focused || a.status === "working" || a.status === "blocked") {
+        this.kelpieDone.delete(a.address);
+      } else if (prev === "working" && a.status === "idle" && !a.focused) {
+        this.kelpieDone.add(a.address);
+        a.status = "done";
+      }
+      this.kelpiePrev.set(a.address, a.status);
+    }
+    for (const addr of [...this.kelpiePrev.keys()]) {
+      if (!live.has(addr)) {
+        this.kelpiePrev.delete(addr);
+        this.kelpieDone.delete(addr);
+      }
+    }
+  }
+
   rows(t, rail) {
     const all = terminals();
     if (this.persist) this.restorePins(all);
-    const list = agents().map(agent => {
+    const kelpieList = kelpieAgents(this.kelpieDone);
+    this.syncKelpieDone(kelpieList);
+    const nativeList = agents().map(agent => {
       const request = this.pendingPins.get(agent.address);
       if (!request?.visible) return agent;
       if (request.accepted && agent.pinned === request.pinned) {
@@ -257,12 +410,28 @@ export class AgentList {
       }
       return { ...agent, pinned: request.pinned };
     });
+    const list = [...nativeList, ...kelpieList];
     const listed = new Map(list.map(a => [a.address, a.status]));
+    const kelpieByPane = new Map(kelpieList.map(a => [a.pane, a]));
     const families = new Map();
     for (const k of all) {
       if (!k.parent || k.state !== "live") continue;
       if (!families.has(k.parent)) families.set(k.parent, []);
       families.get(k.parent).push(k);
+    }
+    for (const k of kelpieList) {
+      if (!k.parent || !listed.has(k.parent)) continue;
+      if (!families.has(k.parent)) families.set(k.parent, []);
+      families.get(k.parent).push({
+        address: k.address,
+        pane: k.pane,
+        name: k.title,
+        template: null,
+        program: k.program,
+        status: k.status,
+        state: "live",
+        isKelpie: true,
+      });
     }
     const tree = (parent, lead = []) => {
       const members = families.get(parent) ?? [];
@@ -287,16 +456,21 @@ export class AgentList {
     const rest = top.filter(item => !item.agent.pinned);
 
     const ordered = [...pinned, ...rest];
-    setAgentOrder(ordered.map(({ agent }) => agent.address));
+    setAgentOrder(ordered.filter(({ agent }) => !agent.isKelpie).map(({ agent }) => agent.address));
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
       .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-      .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
+      .tooltip(`${a.space_name} · ${a.isKelpie ? a.program?.name || a.title : a.tab_name}`)
+      .on_click(() => {
+        run("pane.focus", { pane: a.pane });
+        if (a.isKelpie) run("kelpie.focus");
+      })
       .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
       .child(mark(t, a.status, true))));
 
     const titles = labelsFor(ordered.map(({ agent }) => agent));
-    const shown = focused()?.agent;
+    const focusInfo = focused();
+    const shown = focusInfo?.agent ?? (focusInfo?.pane ? (kelpieByPane.get(focusInfo.pane)?.address ?? null) : null);
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", members: pinned }] : [];
     for (const item of rest) {
       const { agent, state } = item;

@@ -7,6 +7,46 @@ import {
 } from "./protocol.mjs";
 
 const MAX_EVENT_LOG = 2000;
+const SKILL_INVOCATION_RE = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/;
+const EXPANDED_SKILL_RE = /^<skill name="([^"]+)" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/;
+
+function parseSkillInvocation(text) {
+  const m = SKILL_INVOCATION_RE.exec(String(text || "").replace(/\r\n/g, "\n").trim());
+  if (!m) return null;
+  return { name: m[1], userMessage: (m[2] || "").trim() };
+}
+
+function parseExpandedSkill(text) {
+  const m = EXPANDED_SKILL_RE.exec(String(text || "").replace(/\r\n/g, "\n"));
+  if (!m) return null;
+  return { name: m[1].trim(), userMessage: (m[2] || "").trim() };
+}
+
+function pushUserItemReconcilingSkill(items, userItem) {
+  const exp = parseExpandedSkill(userItem.text);
+  if (exp && items.length > 0) {
+    const prev = items[items.length - 1];
+    if (prev && prev.role === "user") {
+      const inv = parseSkillInvocation(prev.text);
+      if (inv && inv.name === exp.name && inv.userMessage === exp.userMessage) {
+        const merged = { ...userItem };
+        if (merged.delivery === undefined && prev.delivery !== undefined) {
+          merged.delivery = prev.delivery;
+        }
+        if (
+          (!Array.isArray(merged.media) || merged.media.length === 0) &&
+          Array.isArray(prev.media) &&
+          prev.media.length > 0
+        ) {
+          merged.media = prev.media;
+        }
+        items[items.length - 1] = merged;
+        return;
+      }
+    }
+  }
+  items.push(userItem);
+}
 
 export class SessionTimeline {
   constructor({
@@ -18,6 +58,9 @@ export class SessionTimeline {
     isSubagent = false,
     parent = null,
     space = null,
+    spaceName = null,
+    paneId = null,
+    origin = null,
     template = null,
   }) {
     const now = Date.now();
@@ -30,6 +73,9 @@ export class SessionTimeline {
       isSubagent: Boolean(isSubagent),
       parent: typeof parent === "string" && parent.trim() ? parent.trim() : null,
       space: typeof space === "string" && space.trim() ? space.trim() : null,
+      spaceName: typeof spaceName === "string" && spaceName.trim() ? spaceName.trim() : null,
+      paneId: typeof paneId === "string" && paneId.trim() ? paneId.trim() : null,
+      origin: typeof origin === "string" && origin.trim() ? origin.trim() : null,
       template: typeof template === "string" && template.trim() ? template.trim() : null,
       nativeSessionId: null,
       sessionFile: null,
@@ -138,6 +184,21 @@ export class SessionTimeline {
         if (event.sessionFile !== undefined) this.meta.sessionFile = event.sessionFile;
         if (event.nativeSessionId !== undefined) this.meta.nativeSessionId = event.nativeSessionId;
         if (event.sessionName !== undefined) this.meta.sessionName = event.sessionName;
+        if (event.space !== undefined) {
+          const nextSpace =
+            typeof event.space === "string" && event.space.trim() ? event.space.trim() : null;
+          const spaceChanged = nextSpace !== this.meta.space;
+          this.meta.space = nextSpace;
+          if (event.spaceName === undefined && spaceChanged) {
+            this.meta.spaceName = null;
+          }
+        }
+        if (event.spaceName !== undefined) {
+          this.meta.spaceName =
+            typeof event.spaceName === "string" && event.spaceName.trim()
+              ? event.spaceName.trim()
+              : null;
+        }
         if (Array.isArray(event.availableModels)) this.meta.availableModels = event.availableModels;
         if (Array.isArray(event.availableThinkingLevels)) {
           this.meta.availableThinkingLevels = event.availableThinkingLevels;
@@ -183,7 +244,7 @@ export class SessionTimeline {
         if (event.images !== undefined) {
           userItem.images = event.images;
         }
-        this.items.push(userItem);
+        pushUserItemReconcilingSkill(this.items, userItem);
         break;
       }
 
@@ -204,7 +265,7 @@ export class SessionTimeline {
               ts: event.ts,
             };
             if (hasMedia) userItem.media = event.media;
-            this.items.push(userItem);
+            pushUserItemReconcilingSkill(this.items, userItem);
           }
         }
         break;
@@ -215,10 +276,18 @@ export class SessionTimeline {
         const idx = Number.isInteger(event.contentIndex) ? event.contentIndex : 0;
         const block = this.#ensureBlock(item, idx, "text");
         block.text += event.delta ?? "";
-        item.text = item.blocks
-          .filter((b) => b.type === "text")
-          .map((b) => b.text)
-          .join("");
+        let textCount = 0;
+        for (let i = 0; i < item.blocks.length; i++) {
+          if (item.blocks[i]?.type === "text") textCount += 1;
+        }
+        if (textCount === 1) {
+          item.text = block.text;
+        } else {
+          item.text = item.blocks
+            .filter((b) => b.type === "text")
+            .map((b) => b.text)
+            .join("");
+        }
         break;
       }
 
@@ -227,10 +296,18 @@ export class SessionTimeline {
         const idx = Number.isInteger(event.contentIndex) ? event.contentIndex : 0;
         const block = this.#ensureBlock(item, idx, "thinking");
         block.text += event.delta ?? "";
-        item.thinking = item.blocks
-          .filter((b) => b.type === "thinking")
-          .map((b) => b.text)
-          .join("\n");
+        let thinkingCount = 0;
+        for (let i = 0; i < item.blocks.length; i++) {
+          if (item.blocks[i]?.type === "thinking") thinkingCount += 1;
+        }
+        if (thinkingCount === 1) {
+          item.thinking = block.text;
+        } else {
+          item.thinking = item.blocks
+            .filter((b) => b.type === "thinking")
+            .map((b) => b.text)
+            .join("\n");
+        }
         break;
       }
 
@@ -275,60 +352,19 @@ export class SessionTimeline {
 
       case "tool_start": {
         const id = event.toolCallId || `tool-${this.seq}`;
-        let item = this.toolById.get(id);
-        if (!item) {
-          item = {
-            id,
-            role: "tool",
-            toolCallId: id,
-            toolName: event.toolName || "tool",
-            args: event.args ?? {},
-            status: "running",
-            output: "",
-            diffs: Array.isArray(event.diffs) ? event.diffs : [],
-            isError: false,
-            exitCode: null,
-            durationMs: null,
-            filePath: event.filePath ?? null,
-            startedAt: event.ts,
-            ts: event.ts,
-          };
-          this.toolById.set(id, item);
-          this.items.push(item);
-        } else {
-          item.toolName = event.toolName || item.toolName;
-          item.args = event.args ?? item.args;
-          item.status = "running";
-          if (Array.isArray(event.diffs)) item.diffs = event.diffs;
-          if (event.filePath) item.filePath = event.filePath;
-        }
+        const item = this.#ensureTool(id, event);
+        item.toolName = event.toolName || item.toolName;
+        item.args = event.args ?? item.args;
+        item.status = "running";
+        if (Array.isArray(event.diffs)) item.diffs = event.diffs;
+        if (event.filePath) item.filePath = event.filePath;
         break;
       }
 
       case "tool_update": {
         const id = event.toolCallId;
         if (id) {
-          let item = this.toolById.get(id);
-          if (!item) {
-            item = {
-              id,
-              role: "tool",
-              toolCallId: id,
-              toolName: event.toolName || "tool",
-              args: event.args ?? {},
-              status: "running",
-              output: "",
-              diffs: [],
-              isError: false,
-              exitCode: null,
-              durationMs: null,
-              filePath: event.filePath ?? null,
-              startedAt: event.ts,
-              ts: event.ts,
-            };
-            this.toolById.set(id, item);
-            this.items.push(item);
-          }
+          const item = this.#ensureTool(id, event);
           if (event.args !== undefined) item.args = event.args;
           if (typeof event.partialOutput === "string") item.output = event.partialOutput;
           else if (typeof event.output === "string") item.output = event.output;
@@ -343,27 +379,7 @@ export class SessionTimeline {
       case "tool_done":
       case "tool_error": {
         const id = event.toolCallId || `tool-${this.seq}`;
-        let item = this.toolById.get(id);
-        if (!item) {
-          item = {
-            id,
-            role: "tool",
-            toolCallId: id,
-            toolName: event.toolName || "tool",
-            args: event.args ?? {},
-            status: "running",
-            output: "",
-            diffs: [],
-            isError: false,
-            exitCode: null,
-            durationMs: null,
-            filePath: event.filePath ?? null,
-            startedAt: event.ts,
-            ts: event.ts,
-          };
-          this.toolById.set(id, item);
-          this.items.push(item);
-        }
+        const item = this.#ensureTool(id, event);
         item.status = event.type === "tool_error" ? "error" : "done";
         item.isError = event.type === "tool_error";
         if (event.args !== undefined) item.args = event.args;
@@ -449,9 +465,16 @@ export class SessionTimeline {
           ts: event.ts,
         });
         if (event.fatal) {
+          const ts = event.ts ?? Date.now();
+          this.meta.streaming = false;
           this.meta.queue = { steering: [], followUp: [] };
-          if (!this.meta.streaming) {
-            this.meta.status = "error";
+          this.meta.idleSince = null;
+          if (this.meta.status !== "error") this.meta.statusChangedAt = ts;
+          this.meta.status = "error";
+          if (this.activeAssistantId) {
+            const active = this.assistantById.get(this.activeAssistantId);
+            if (active) active.done = true;
+            this.activeAssistantId = null;
           }
         }
         break;
@@ -585,6 +608,31 @@ export class SessionTimeline {
     this.meta.usage = createEmptyUsage();
   }
 
+  #ensureTool(id, event) {
+    let item = this.toolById.get(id);
+    if (!item) {
+      item = {
+        id,
+        role: "tool",
+        toolCallId: id,
+        toolName: event.toolName || "tool",
+        args: event.args ?? {},
+        status: "running",
+        output: "",
+        diffs: Array.isArray(event.diffs) ? event.diffs : [],
+        isError: false,
+        exitCode: null,
+        durationMs: null,
+        filePath: event.filePath ?? null,
+        startedAt: event.ts,
+        ts: event.ts,
+      };
+      this.toolById.set(id, item);
+      this.items.push(item);
+    }
+    return item;
+  }
+
   #ensureAssistant(messageId, ts) {
     const id = messageId || this.activeAssistantId || `assistant-${this.seq}`;
     let item = this.assistantById.get(id);
@@ -647,6 +695,10 @@ export class SessionTimeline {
 
   #hydrateHistory(history) {
     for (const item of history) {
+      if (item.role === "user") {
+        pushUserItemReconcilingSkill(this.items, item);
+        continue;
+      }
       if (item.role === "tool" && item.toolCallId) {
         this.toolById.set(item.toolCallId, item);
       } else if (item.role === "assistant" && item.id) {

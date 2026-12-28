@@ -1,12 +1,18 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
+import { BlockList, isIP } from "node:net";
+import { isLoopbackHost } from "./config.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_CONTROL_BYTES = 125;
 const DEFAULT_MAX_WRITABLE_BYTES = 4 * 1024 * 1024;
 
-function extractBareHost(hostHeader) {
+const TAILSCALE_SUBNETS = new BlockList();
+TAILSCALE_SUBNETS.addSubnet("100.64.0.0", 10, "ipv4");
+TAILSCALE_SUBNETS.addSubnet("fd7a:115c:a1e0::", 48, "ipv6");
+
+export function extractBareHost(hostHeader) {
   if (typeof hostHeader !== "string") return "";
   const trimmed = hostHeader.trim().toLowerCase();
   if (!trimmed) return "";
@@ -26,59 +32,23 @@ function extractBareHost(hostHeader) {
   return trimmed;
 }
 
-function parseIpv6Groups(raw) {
-  let addr = raw.trim().toLowerCase();
+function stripBracketsAndZone(raw) {
+  let addr = String(raw || "").trim().toLowerCase();
   if (addr.startsWith("[") && addr.endsWith("]")) {
     addr = addr.slice(1, -1);
   }
   const zoneIdx = addr.indexOf("%");
-  if (zoneIdx !== -1) addr = addr.slice(0, zoneIdx);
-  if (!addr || !/^[0-9a-f:]+$/.test(addr)) return null;
-
-  const doubleColonParts = addr.split("::");
-  if (doubleColonParts.length > 2) return null;
-
-  const parsePart = (part) => {
-    if (!part) return [];
-    const segs = part.split(":");
-    const nums = [];
-    for (const seg of segs) {
-      if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
-      nums.push(Number.parseInt(seg, 16));
-    }
-    return nums;
-  };
-
-  if (doubleColonParts.length === 1) {
-    const groups = parsePart(doubleColonParts[0]);
-    return groups && groups.length === 8 ? groups : null;
-  }
-
-  const left = parsePart(doubleColonParts[0]);
-  const right = parsePart(doubleColonParts[1]);
-  if (!left || !right) return null;
-  const missing = 8 - (left.length + right.length);
-  if (missing < 1) return null;
-  return [...left, ...new Array(missing).fill(0), ...right];
+  return zoneIdx !== -1 ? addr.slice(0, zoneIdx) : addr;
 }
 
 export function isTailscaleIpv4(bareHost) {
-  const m = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(
-    bareHost
-  );
-  if (!m) return false;
-  const a = Number.parseInt(m[1], 10);
-  const b = Number.parseInt(m[2], 10);
-  const c = Number.parseInt(m[3], 10);
-  const d = Number.parseInt(m[4], 10);
-  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
-  return a === 100 && b >= 64 && b <= 127;
+  const addr = String(bareHost || "").trim();
+  return isIP(addr) === 4 && TAILSCALE_SUBNETS.check(addr, "ipv4");
 }
 
 export function isTailscaleIpv6(bareHost) {
-  const groups = parseIpv6Groups(bareHost);
-  if (!groups) return false;
-  return groups[0] === 0xfd7a && groups[1] === 0x115c && groups[2] === 0xa1e0;
+  const addr = stripBracketsAndZone(bareHost);
+  return isIP(addr) === 6 && TAILSCALE_SUBNETS.check(addr, "ipv6");
 }
 
 export function isTailscaleDnsName(bareHost) {
@@ -116,16 +86,12 @@ function stripBrackets(host) {
   return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
 }
 
-function isLoopbackBareHost(bare) {
-  return bare === "127.0.0.1" || bare === "localhost" || bare === "[::1]" || bare === "::1";
-}
-
 export function isAllowedHost(hostHeader, options = {}) {
   if (!hostHeader || !String(hostHeader).trim()) return false;
   const fullLower = String(hostHeader).trim().toLowerCase();
   const bare = extractBareHost(fullLower);
   if (!bare) return false;
-  if (isLoopbackBareHost(bare)) {
+  if (isLoopbackHost(bare)) {
     return true;
   }
   const allowTailscale = options.allowTailscale !== false;
@@ -138,6 +104,58 @@ export function isAllowedHost(hostHeader, options = {}) {
   return false;
 }
 
+const PROXY_HEADERS = new Set([
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+]);
+
+export function hasProxyOrTailscaleHeaders(headers) {
+  if (!headers || typeof headers !== "object") return false;
+  for (const key of Object.keys(headers)) {
+    const lower = key.toLowerCase();
+    if (PROXY_HEADERS.has(lower) || lower.startsWith("tailscale-")) {
+      if (headers[key] !== undefined) return true;
+    }
+  }
+  return false;
+}
+
+export function isAllowedTailscaleUser(
+  hostHeader,
+  tailscaleUserLoginHeader,
+  allowedTailscaleUsers,
+  { headers = null, authKind = null } = {}
+) {
+  if (!Array.isArray(allowedTailscaleUsers) || allowedTailscaleUsers.length === 0) {
+    return true;
+  }
+  const normalizedAllowed = new Set(
+    allowedTailscaleUsers
+      .map((u) => (typeof u === "string" ? u.trim().toLowerCase() : ""))
+      .filter(Boolean)
+  );
+  if (normalizedAllowed.size === 0) {
+    return true;
+  }
+  const hasLoginHeader =
+    tailscaleUserLoginHeader !== undefined ||
+    Boolean(headers && headers["tailscale-user-login"] !== undefined);
+  const hasProxyHeaders = hasProxyOrTailscaleHeaders(headers);
+  const bare = extractBareHost(hostHeader);
+  const nonLoopbackHost = !bare || !isLoopbackHost(bare);
+  const isMobileAuth = authKind === "mobile";
+
+  if (!hasLoginHeader && !hasProxyHeaders && !nonLoopbackHost && !isMobileAuth) {
+    return true;
+  }
+  if (typeof tailscaleUserLoginHeader !== "string") {
+    return false;
+  }
+  const login = tailscaleUserLoginHeader.trim().toLowerCase();
+  return login.length > 0 && normalizedAllowed.has(login);
+}
+
 export function isAllowedOrigin(originHeader, options = {}, requestHost = "") {
   if (!originHeader) return true;
   try {
@@ -145,7 +163,7 @@ export function isAllowedOrigin(originHeader, options = {}, requestHost = "") {
     if (url.protocol !== "http:" && url.protocol !== "https:") return false;
     const originBare = extractBareHost(url.hostname);
     if (!originBare) return false;
-    if (isLoopbackBareHost(originBare)) return true;
+    if (isLoopbackHost(originBare)) return true;
     if (matchesCustomAllowedHost(originBare, url.host.toLowerCase(), options.allowedHosts)) {
       return true;
     }
@@ -230,11 +248,16 @@ export class WebSocketConnection extends EventEmitter {
       : DEFAULT_MAX_WRITABLE_BYTES;
     this.alive = true;
     this.pingTimer = null;
+    this.authTimer = null;
     this.onPingTick = typeof options.onPingTick === "function" ? options.onPingTick : null;
     const pingIntervalMs =
       Number.isInteger(options.pingIntervalMs) && options.pingIntervalMs > 0
         ? options.pingIntervalMs
         : 0;
+    const authCheckIntervalMs =
+      Number.isInteger(options.authCheckIntervalMs) && options.authCheckIntervalMs > 0
+        ? options.authCheckIntervalMs
+        : 30000;
 
     socket.setNoDelay(true);
     socket.on("data", (chunk) => this.#onData(chunk));
@@ -273,6 +296,17 @@ export class WebSocketConnection extends EventEmitter {
       if (typeof this.pingTimer.unref === "function") {
         this.pingTimer.unref();
       }
+    } else if (this.onPingTick && authCheckIntervalMs > 0) {
+      this.authTimer = setInterval(() => {
+        if (this.closed) {
+          this.#clearPingTimer();
+          return;
+        }
+        this.onPingTick(this);
+      }, authCheckIntervalMs);
+      if (typeof this.authTimer.unref === "function") {
+        this.authTimer.unref();
+      }
     }
 
     if (head && head.length > 0) {
@@ -284,6 +318,10 @@ export class WebSocketConnection extends EventEmitter {
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.authTimer !== null) {
+      clearInterval(this.authTimer);
+      this.authTimer = null;
     }
   }
 
@@ -519,12 +557,6 @@ export function handleWebSocketUpgrade(req, socket, head, options = {}) {
     version !== "13"
   ) {
     socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-    socket.destroy();
-    return null;
-  }
-
-  if (!isAllowedOrigin(req.headers.origin, options, req.headers.host)) {
-    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     socket.destroy();
     return null;
   }

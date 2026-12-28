@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { attachJsonlLineReader, serializeJsonLine } from "../jsonl.mjs";
+import { attachJsonlLineReader } from "../jsonl.mjs";
 import { discoverStartupContext } from "../discovery.mjs";
 import { extractMediaFromContent, extractMediaFromPromptImages } from "../media.mjs";
 import {
@@ -10,6 +10,14 @@ import {
   computeContextPercent,
   formatError,
 } from "../protocol.mjs";
+import {
+  buildChildEnv,
+  buildMediaCtx,
+  createStderrRingBuffer,
+  forceKillTree,
+  waitForExit,
+  zeroUsageTotals,
+} from "./process-utils.mjs";
 
 const AGY_CAPABILITIES = Object.freeze({
   streamsThinking: true,
@@ -26,7 +34,6 @@ const AGY_CAPABILITIES = Object.freeze({
 
 const INIT_TIMEOUT_MS = 30000;
 const SESSION_OP_TIMEOUT_MS = 20000;
-const MAX_STDERR_BYTES = 16 * 1024;
 const MAX_SESSION_LIST_PAGES = 10;
 
 const FILE_MUTATION_TOOLS = new Set([
@@ -304,46 +311,6 @@ function buildSpawnSpec(config, internal = {}) {
   return { command, args: ["acp"] };
 }
 
-function buildChildEnv(internal = {}, options = {}, id = "") {
-  const env = { ...process.env };
-  delete env.HC_TERMINAL_ID;
-  if (id) {
-    env.AGENT_SESSION_ID = id;
-  }
-  if (options?.parent) {
-    env.AGENT_PARENT_ID = String(options.parent);
-  }
-  if (internal.env && typeof internal.env === "object") {
-    for (const [k, v] of Object.entries(internal.env)) {
-      if (v === undefined || v === null) delete env[k];
-      else env[k] = String(v);
-    }
-  }
-  return env;
-}
-
-function forceKillTree(child) {
-  if (!child || !child.pid) return;
-  if (process.platform === "win32") {
-    try {
-      const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.on("error", () => {});
-      killer.unref();
-      return;
-    } catch {
-      // Fall through to child.kill.
-    }
-  }
-  try {
-    child.kill("SIGKILL");
-  } catch {
-    // Ignore kill race.
-  }
-}
-
 function translateRpcError(method, err) {
   if (err && typeof err.code === "number" && err.code === -32000) {
     const detail = stringField(recordField(err.data).message) ?? err.message;
@@ -586,8 +553,7 @@ export class AgyAcpAdapter {
     this.detachStdout = null;
     this.pendingRpc = new Map();
     this.pendingPrompts = new Map();
-    this.stderrChunks = [];
-    this.stderrBytes = 0;
+    this.stderrBuf = createStderrRingBuffer();
     this.closed = false;
     this.closing = false;
     this.closePromise = null;
@@ -612,18 +578,16 @@ export class AgyAcpAdapter {
     this.availableModels = [];
     this.availableThinkingLevels = [];
     this.hasNativeThoughtLevel = false;
-    this.nativeThoughtLevels = [];
     this.syntheticEffortMap = new Map();
     this.commands = [];
     this.contextWindow = null;
     this.contextTokens = null;
-    this.baseTotals = this.#zeroTotals();
+    this.baseTotals = zeroUsageTotals({ reasoningTokens: null });
 
     this.toolMeta = new Map();
     this.currentAssistant = null;
     this.currentStepId = null;
     this.replayCollector = null;
-    this.agentInfo = null;
   }
 
   async start() {
@@ -647,7 +611,7 @@ export class AgyAcpAdapter {
         this.#cancelPendingPrompts();
         this.#rejectAllPending(
           new Error(
-            `agy ACP exited (code=${code ?? "null"}, signal=${signal ?? "null"})${this.#formatStderrSuffix()}`
+            `agy ACP exited (code=${code ?? "null"}, signal=${signal ?? "null"})${this.stderrBuf.formatSuffix()}`
           )
         );
         if (!this.closed && !this.closing) {
@@ -655,7 +619,7 @@ export class AgyAcpAdapter {
             type: "error",
             source: "agy-acp",
             fatal: true,
-            message: `agy process exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${this.#formatStderrSuffix()}`,
+            message: `agy process exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${this.stderrBuf.formatSuffix()}`,
           });
         }
         resolve({ code, signal });
@@ -677,20 +641,14 @@ export class AgyAcpAdapter {
     });
 
     child.stderr.on("data", (chunk) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      this.stderrChunks.push(buf);
-      this.stderrBytes += buf.length;
-      while (this.stderrBytes > MAX_STDERR_BYTES && this.stderrChunks.length > 0) {
-        const dropped = this.stderrChunks.shift();
-        this.stderrBytes -= dropped.length;
-      }
+      this.stderrBuf.push(chunk);
     });
 
     this.detachStdout = attachJsonlLineReader(child.stdout, (line) => {
       this.#handleStdoutLine(line);
     });
 
-    const initResult = await this.#sendRequest(
+    await this.#sendRequest(
       "initialize",
       {
         protocolVersion: 1,
@@ -706,7 +664,6 @@ export class AgyAcpAdapter {
       },
       INIT_TIMEOUT_MS
     );
-    this.agentInfo = recordField(initResult?.agentInfo);
 
     const resumeId = this.#resolveResumeId(this.options);
     const wantContinue = this.options.continue === true || this.options.resume === true;
@@ -816,7 +773,14 @@ export class AgyAcpAdapter {
       { sessionId: this.nativeSessionId, configId: "model", value: target },
       SESSION_OP_TIMEOUT_MS
     );
+    const prevModelId = this.currentModel?.id ?? null;
     this.#applySessionMeta(result, { fallbackModelId: target });
+    if (this.currentModel?.id !== prevModelId) {
+      this.contextWindow = Number.isFinite(this.currentModel?.contextWindow)
+        ? this.currentModel.contextWindow
+        : null;
+      this.onEvent({ type: "usage_update", usage: this.#buildUsageSnapshot() });
+    }
     this.onEvent({
       type: "state_update",
       model: this.currentModel,
@@ -893,6 +857,7 @@ export class AgyAcpAdapter {
       id: s.sessionId,
       sessionId: s.sessionId,
       title: s.title || s.sessionId.slice(0, 12),
+      hasTitle: Boolean(s.title),
       cwd: s.cwd || resolvedCwd,
       updatedAt: s.updatedAt || null,
       harness: "agy",
@@ -975,13 +940,31 @@ export class AgyAcpAdapter {
     throw new Error(`Unsupported pending request kind: ${pending.kind}`);
   }
 
+  async #cancelAndSettleActiveTurn(timeoutMs = 1500) {
+    this.turnEpoch += 1;
+    if (this.streaming && this.nativeSessionId) {
+      this.turnAborted = true;
+      this.#sendNotify("session/cancel", { sessionId: this.nativeSessionId });
+    }
+    const active = this.activeTurnPromise;
+    if (active) {
+      let timer = null;
+      await Promise.race([
+        active.catch(() => {}),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          if (typeof timer.unref === "function") timer.unref();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async switchSession(sessionId) {
     const target = stringField(sessionId);
     if (!target) throw new Error("sessionId is required");
     const resolvedCwd = path.resolve(this.cwd);
-    if (this.streaming && this.nativeSessionId) {
-      this.#sendNotify("session/cancel", { sessionId: this.nativeSessionId });
-    }
+    await this.#cancelAndSettleActiveTurn();
     this.#clearTransientState();
     const history = await this.#openExistingSession(target, resolvedCwd);
     this.onEvent({
@@ -1003,9 +986,7 @@ export class AgyAcpAdapter {
 
   async newSession() {
     const resolvedCwd = path.resolve(this.cwd);
-    if (this.streaming && this.nativeSessionId) {
-      this.#sendNotify("session/cancel", { sessionId: this.nativeSessionId });
-    }
+    await this.#cancelAndSettleActiveTurn();
     this.#clearTransientState();
     await this.#createNewSession(resolvedCwd);
     this.onEvent({
@@ -1067,22 +1048,22 @@ export class AgyAcpAdapter {
       // Ignore already-closed stdin.
     }
 
-    const exitedGracefully = await this.#waitExit(1500);
+    const exitedGracefully = await waitForExit(this.exitPromise, this.exited, 1500);
     if (!exitedGracefully && !this.exited) {
       if (process.platform === "win32") {
         // On Windows, SIGTERM kills only the direct PID and skips child trees.
         forceKillTree(child);
-        await this.#waitExit(1000);
+        await waitForExit(this.exitPromise, this.exited, 1000);
       } else {
         try {
           child.kill("SIGTERM");
         } catch {
           // Ignore kill race.
         }
-        const exitedAfterTerm = await this.#waitExit(750);
+        const exitedAfterTerm = await waitForExit(this.exitPromise, this.exited, 750);
         if (!exitedAfterTerm && !this.exited) {
           forceKillTree(child);
-          await this.#waitExit(1000);
+          await waitForExit(this.exitPromise, this.exited, 1000);
         }
       }
     }
@@ -1157,13 +1138,7 @@ export class AgyAcpAdapter {
   }
 
   #mediaCtx() {
-    return {
-      cacheDir:
-        this.config?.mediaCacheDir ||
-        (this.config?.dataDir ? path.join(this.config.dataDir, "media-cache") : null),
-      appHome: this.config?.appHome || null,
-      cwd: this.cwd,
-    };
+    return buildMediaCtx(this.config, this.cwd);
   }
 
   async #openExistingSession(sessionId, cwd) {
@@ -1289,6 +1264,11 @@ export class AgyAcpAdapter {
 
   #applySessionMeta(meta, fallbacks = {}) {
     const rec = recordField(meta);
+    const metaTitle =
+      stringField(rec.title) || stringField(recordField(rec.sessionInfo).title);
+    if (metaTitle && !(this.options.isSubagent && String(this.options.name || "").trim())) {
+      this.sessionName = metaTitle;
+    }
     const modelsBlock = recordField(rec.models);
     if (Array.isArray(modelsBlock.availableModels) && modelsBlock.availableModels.length > 0) {
       this.rawAvailableModels = modelsBlock.availableModels
@@ -1322,7 +1302,6 @@ export class AgyAcpAdapter {
           if (levels.length > 0) {
             sawThoughtLevel = true;
             this.hasNativeThoughtLevel = true;
-            this.nativeThoughtLevels = levels;
             this.availableThinkingLevels = levels;
             this.syntheticEffortMap.clear();
             if (typeof o.currentValue === "string") this.thinkingLevel = o.currentValue;
@@ -1333,7 +1312,6 @@ export class AgyAcpAdapter {
       }
       if (!sawThoughtLevel) {
         this.hasNativeThoughtLevel = false;
-        this.nativeThoughtLevels = [];
       }
     }
 
@@ -1414,17 +1392,6 @@ export class AgyAcpAdapter {
     return this.baseModelId;
   }
 
-  #zeroTotals() {
-    return {
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-      reasoningTokens: null,
-      totalTokens: 0,
-    };
-  }
-
   #commitUsage(turnUsage) {
     this.baseTotals = {
       inputTokens: this.baseTotals.inputTokens + turnUsage.inputTokens,
@@ -1484,9 +1451,8 @@ export class AgyAcpAdapter {
     this.sessionName = null;
     this.commands = [];
     this.hasNativeThoughtLevel = false;
-    this.nativeThoughtLevels = [];
     this.syntheticEffortMap.clear();
-    this.baseTotals = this.#zeroTotals();
+    this.baseTotals = zeroUsageTotals({ reasoningTokens: null });
   }
 
   #ensureAssistantBlock(stepId, blockType) {
@@ -1980,7 +1946,7 @@ export class AgyAcpAdapter {
     if (!this.proc || this.proc.stdin.destroyed) {
       throw new Error("agy ACP stdin is closed");
     }
-    this.proc.stdin.write(serializeJsonLine(record));
+    this.proc.stdin.write(`${JSON.stringify(record)}\n`);
   }
 
   #rejectAllPending(err) {
@@ -1990,27 +1956,4 @@ export class AgyAcpAdapter {
     }
     this.pendingRpc.clear();
   }
-
-  #formatStderrSuffix() {
-    if (this.stderrChunks.length === 0) return "";
-    const text = Buffer.concat(this.stderrChunks).toString("utf8").trim();
-    if (!text) return "";
-    return ` | stderr: ${text.slice(-500)}`;
-  }
-
-  #waitExit(timeoutMs) {
-    if (!this.exitPromise || this.exited) return Promise.resolve(true);
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(false), timeoutMs);
-      if (typeof timer.unref === "function") timer.unref();
-      this.exitPromise.finally(() => {
-        clearTimeout(timer);
-        resolve(true);
-      });
-    });
-  }
-}
-
-export function createAgyAcpAdapter(ctx) {
-  return new AgyAcpAdapter(ctx);
 }

@@ -1,6 +1,6 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, TextView } from "gpui-base";
-import { folderDisplay, formatUsageInt, isMediaFilePath, linkifyLocalFileMarkdown } from "./format.js";
+import { folderDisplay, formatUsageInt, isMediaFilePath } from "./format.js";
 
 function escapeHtml(raw) {
   const s = String(raw ?? "");
@@ -13,13 +13,23 @@ function escapeHtml(raw) {
     .replace(/\n/g, "<br>");
 }
 
-function selectablePlainText(id, text, onSelectionChange) {
-  let tv = TextView.html(id, escapeHtml(text))
+function cachedRowHtml(row, prop, text) {
+  if (!row) return escapeHtml(text);
+  let html = row[prop];
+  if (html === undefined) {
+    html = escapeHtml(text);
+    row[prop] = html;
+  }
+  return html;
+}
+
+function selectablePlainText(id, text, onSelectionChange, row = null, cacheProp = "_html") {
+  let tv = TextView.html(id, cachedRowHtml(row, cacheProp, text))
     .selectable(true)
     .w_full()
     .min_w(0);
   if (typeof onSelectionChange === "function") {
-    tv = tv.on_selection_change((sel, cx) => onSelectionChange(sel, cx));
+    tv = tv.on_selection_change(onSelectionChange);
   }
   return tv;
 }
@@ -250,7 +260,6 @@ function renderMediaCard(row, t) {
       );
   }
 
-  // Audio card (WhatsApp-style compact bubble)
   const bars = waveformBarHeights(row.filePath || row.name, 28);
   const accentFg = t.accent_foreground || "#ffffff";
   return div()
@@ -348,28 +357,13 @@ function renderMediaCard(row, t) {
 
 function statusTone(status, t) {
   if (status === "error") {
-    return {
-      bg: t.ansi1 + "18",
-      border: t.ansi1 + "55",
-      dot: t.ansi1,
-      label: t.ansi1,
-    };
+    return { bg: t.ansi1 + "18", border: t.ansi1 + "55", dot: t.ansi1, label: t.ansi1 };
   }
   if (status === "done") {
-    return {
-      bg: t.ansi2 + "10",
-      border: t.ansi2 + "3a",
-      dot: t.ansi2,
-      label: t.ansi2,
-    };
+    return { bg: t.ansi2 + "10", border: t.ansi2 + "3a", dot: t.ansi2, label: t.ansi2 };
   }
   const runColor = t.working || t.ansi6 || t.accent;
-  return {
-    bg: runColor + "12",
-    border: runColor + "4d",
-    dot: runColor,
-    label: runColor,
-  };
+  return { bg: runColor + "12", border: runColor + "4d", dot: runColor, label: runColor };
 }
 
 function quotaRemainingColor(pct, t) {
@@ -425,17 +419,7 @@ function renderUsageCard(row, t, monoFamily) {
             .border_b_1()
             .border_color(t.border)
             .child(
-              div()
-                .flex_none()
-                .size(19)
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(5)
-                .bg(agyColor + "20")
-                .border_1()
-                .border_color(agyColor + "48")
-                .child(svg("mods/unified-agent/assets/agy.svg").size(12).text_color(agyColor))
+              image("mods/kelpie/assets/kelpie.png").size(19).rounded(5).flex_none()
             )
             .child(
               div()
@@ -505,14 +489,7 @@ function renderUsageCard(row, t, monoFamily) {
                           .h(18)
                           .gap(8)
                           .items_center()
-                          .child(
-                            div()
-                              .flex_1()
-                              .min_w(0)
-                              .text_size(11.5)
-                              .text_color(t.muted)
-                              .child("Context")
-                          )
+                          .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.muted).child("Context"))
                           .child(
                             div()
                               .flex_none()
@@ -559,13 +536,7 @@ function renderUsageCard(row, t, monoFamily) {
                       .w_full()
                       .h(18)
                       .items_center()
-                      .child(
-                        div()
-                          .flex_1()
-                          .text_size(11.5)
-                          .text_color(t.muted)
-                          .child("Total tokens")
-                      )
+                      .child(div().flex_1().text_size(11.5).text_color(t.muted).child("Total tokens"))
                       .child(
                         div()
                           .flex_none()
@@ -627,7 +598,6 @@ function renderUsageCard(row, t, monoFamily) {
                           (group.buckets || []).map((bucket) => {
                             const pct = Math.max(0, Math.min(100, bucket.remainingPct));
                             const bColor = quotaRemainingColor(pct, t);
-                            const pctLabel = `${Math.round(pct)}%`;
                             return v_flex()
                               .w_full()
                               .h(bucket.resetRaw ? 46 : 28)
@@ -662,7 +632,7 @@ function renderUsageCard(row, t, monoFamily) {
                                       .text_size(10)
                                       .font_semibold()
                                       .text_color(bColor)
-                                      .child(pctLabel)
+                                      .child(`${Math.round(pct)}%`)
                                   )
                               )
                               .child(
@@ -712,716 +682,628 @@ function renderUsageCard(row, t, monoFamily) {
     );
 }
 
-export function renderTimelineRow(row, t, opts = {}) {
-  const fontSize = opts.fontSize || 13;
-  const monoSize = opts.monoSize || 12;
-  const monoFamily = opts.monoFamily || "FiraCode Nerd Font";
-  const homeDir = opts.homeDir || "";
-  const cwd = opts.cwd || "";
-  const fileExistsCache = opts.fileExistsCache || null;
-  const onRowClick = typeof opts.onRowClick === "function" ? opts.onRowClick : null;
-  const onLinkClick = typeof opts.onLinkClick === "function" ? opts.onLinkClick : null;
-  const onSelectionChange = typeof opts.onSelectionChange === "function" ? opts.onSelectionChange : null;
-  const inlineFileLinks = Boolean(opts.inlineFileLinks);
+const ROW_RENDERERS = {
+  spacer: (row) => div().h(row.height).w_full(),
 
-  const attachRowClick = (el) =>
-    onRowClick ? el.on_click((_e, cx) => onRowClick(row.key, cx)) : el;
-
-  switch (row.kind) {
-    case "spacer":
-      return div().h(row.height).w_full();
-
-    case "user": {
-      const delivery = row.item?.delivery;
-      const userAccent =
-        delivery === "steer"
-          ? t.ansi3
-          : delivery === "followUp"
-            ? t.ansi6
-            : t.ansi4 || t.accent;
-      const userBg =
-        delivery === "steer"
-          ? t.ansi3 + "14"
-          : delivery === "followUp"
-            ? t.ansi6 + "14"
-            : t.surface;
-      return div()
-        .w_full()
-        .min_w(0)
-        .pl(16)
-        .pr(22)
-        .py(3)
-        .child(
-          v_flex()
-            .w_full()
-            .min_w(0)
-            .px(12)
-            .py(8)
-            .gap(4)
-            .rounded(7)
-            .bg(userBg)
-            .border_l_2()
-            .border_color(userAccent)
-            .when(Boolean(delivery && delivery !== "prompt"), (el) =>
-              el.child(
-                h_flex()
-                  .gap(6)
-                  .items_center()
-                  .child(
-                    div()
-                      .px(5)
-                      .h(16)
-                      .flex()
-                      .items_center()
-                      .rounded(4)
-                      .bg(delivery === "steer" ? t.ansi3 + "24" : t.ansi6 + "24")
-                      .text_size(9.5)
-                      .font_semibold()
-                      .text_color(delivery === "steer" ? t.ansi3 : t.ansi6)
-                      .child(delivery === "steer" ? "STEER" : "FOLLOW-UP")
-                  )
-              )
-            )
-            .child(
-              div()
-                .w_full()
-                .min_w(0)
-                .font_family(monoFamily)
-                .text_size(fontSize)
-                .text_color(t.foreground)
-                .child(selectablePlainText(`${row.key}:u`, row.item?.text || "", onSelectionChange))
-            )
-        );
-    }
-
-    case "skill-hdr": {
-      const skillColor = t.cyan || t.ansi6 || t.accent;
-      return attachRowClick(
-        div()
-          .id(`row-${row.key}`)
+  user: (row, t, ctx) => {
+    const delivery = row.item?.delivery;
+    const userAccent =
+      delivery === "steer" ? t.ansi3 : delivery === "followUp" ? t.ansi6 : t.ansi4 || t.accent;
+    const userBg =
+      delivery === "steer" ? t.ansi3 + "14" : delivery === "followUp" ? t.ansi6 + "14" : t.surface;
+    return div()
+      .w_full()
+      .min_w(0)
+      .pl(16)
+      .pr(22)
+      .py(3)
+      .child(
+        v_flex()
           .w_full()
           .min_w(0)
-          .pl(16)
-          .pr(22)
-          .min_h(row.height)
-          .flex()
-          .items_center()
-          .cursor_pointer()
-          .child(
-            h_flex()
-              .w_full()
-              .min_w(0)
-              .min_h(24)
-              .px(10)
-              .py(3)
-              .gap(7)
-              .items_center()
-              .rounded(6)
-              .bg(skillColor + "12")
-              .border_l_2()
-              .border_color(skillColor + "88")
-              .text_size(11.5)
-              .child(div().flex_none().w(10).text_size(10.5).text_color(skillColor).child(row.expanded ? "▾" : "▸"))
-              .child(
-                div()
-                  .flex_none()
-                  .px(5)
-                  .h(16)
-                  .flex()
-                  .items_center()
-                  .rounded(4)
-                  .bg(skillColor + "20")
-                  .text_size(9.5)
-                  .font_semibold()
-                  .text_color(skillColor)
-                  .child("skill")
-              )
-              .child(
-                div()
-                  .flex_none()
-                  .font_semibold()
-                  .text_color(t.foreground)
-                  .child(row.name || "")
-              )
-              .when(Boolean(row.locationDisplay), (el) =>
-                el.child(
+          .px(12)
+          .py(8)
+          .gap(4)
+          .rounded(7)
+          .bg(userBg)
+          .border_l_2()
+          .border_color(userAccent)
+          .when(Boolean(delivery && delivery !== "prompt"), (el) =>
+            el.child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(
                   div()
-                    .flex_1()
-                    .min_w(0)
-                    .truncate()
-                    .font_family(monoFamily)
-                    .text_size(11)
-                    .text_color(t.dim)
-                    .child(row.locationDisplay)
-                )
-              )
-              .when(!row.locationDisplay, (el) => el.child(div().flex_1()))
-          )
-      );
-    }
-
-    case "cot-hdr": {
-      const cotColor = t.purple || t.ansi5 || t.accent;
-      return attachRowClick(
-        div()
-          .id(`row-${row.key}`)
-          .w_full()
-          .min_w(0)
-          .pl(16)
-          .pr(22)
-          .h(row.height)
-          .flex()
-          .items_center()
-          .cursor_pointer()
-          .child(
-            h_flex()
-              .w_full()
-              .min_w(0)
-              .h(22)
-              .px(10)
-              .gap(6)
-              .items_center()
-              .rounded_t(5)
-              .when(row.collapsed, (el) => el.rounded_b(5))
-              .bg(cotColor + "10")
-              .border_l_2()
-              .border_color(cotColor + (row.streaming ? "cc" : "77"))
-              .text_size(11.5)
-              .text_color(t.dim)
-              .child(div().flex_none().w(10).text_color(cotColor).child(row.collapsed ? "▸" : "▾"))
-              .child(
-                div()
-                  .flex_none()
-                  .italic()
-                  .font_medium()
-                  .text_color(cotColor)
-                  .when(Boolean(row.streaming), (el) =>
-                    el.loop("opacity", { from: 0.45, to: 1, period: 1400, easing: "ease-in-out" })
-                  )
-                  .child(row.streaming ? "Thinking…" : "Thinking")
-              )
-              .when(row.collapsed && Boolean(row.preview), (el) =>
-                el.child(div().flex_1().min_w(0).truncate().italic().text_color(t.dim).child(row.preview))
-              )
-              .when(!row.collapsed, (el) => el.child(div().flex_1()))
-              .child(div().flex_none().text_size(10).text_color(t.fgMuted || t.dim).child("Ctrl+T"))
-          )
-      );
-    }
-
-    case "cot-line": {
-      const cotColor = t.purple || t.ansi5 || t.accent;
-      return div()
-        .w_full()
-        .min_w(0)
-        .pl(16)
-        .pr(22)
-        .child(
-          div()
-            .w_full()
-            .min_w(0)
-            .pl(12)
-            .pr(10)
-            .py(1)
-            .when(row.isLast, (el) => el.pb(6))
-            .bg(cotColor + "08")
-            .border_l_2()
-            .border_color(cotColor + "55")
-            .font_family(monoFamily)
-            .italic()
-            .text_size(fontSize - 1)
-            .text_color(t.dim)
-            .child(selectablePlainText(`${row.key}:c`, row.text || " ", onSelectionChange))
-        );
-    }
-
-    case "md": {
-      const mdContent = inlineFileLinks
-        ? linkifyLocalFileMarkdown(row.rawText || row.text, fileExistsCache, { cwd, homeDir })
-        : row.text;
-      let tv = TextView.markdown(row.key, mdContent)
-        .selectable(true)
-        .raw_html(false)
-        .w_full()
-        .min_w(0);
-      if (onSelectionChange) {
-        tv = tv.on_selection_change((sel, cx) => onSelectionChange(sel, cx));
-      }
-      if (onLinkClick) {
-        tv = tv.on_link_click((url, cx) => onLinkClick(url, cx));
-      }
-      return div()
-        .w_full()
-        .min_w(0)
-        .pl(16)
-        .pr(22)
-        .py(2)
-        .font_family(monoFamily)
-        .text_size(fontSize)
-        .text_color(t.foreground)
-        .child(tv);
-    }
-
-    case "code-hdr": {
-      return attachRowClick(
-        div()
-          .id(`row-${row.key}`)
-          .w_full()
-          .min_w(0)
-          .pl(16)
-          .pr(22)
-          .h(row.height)
-          .flex()
-          .items_center()
-          .cursor_pointer()
-          .child(
-            h_flex()
-              .w_full()
-              .min_w(0)
-              .h(26)
-              .px(10)
-              .gap(8)
-              .items_center()
-              .rounded_t(6)
-              .bg(t.surface)
-              .border_t_1()
-              .border_x_1()
-              .border_color(t.border)
-              .text_size(11)
-              .child(
-                div()
-                  .flex_1()
-                  .min_w(0)
-                  .truncate()
-                  .font_family(monoFamily)
-                  .text_color(t.ansi6 || t.dim)
-                  .child(row.lang || "text")
-              )
-              .child(
-                div()
-                  .flex_none()
-                  .px(7)
-                  .h(18)
-                  .flex()
-                  .items_center()
-                  .rounded(4)
-                  .bg(row.copied ? t.ansi2 + "28" : t.raised)
-                  .border_1()
-                  .border_color(row.copied ? t.ansi2 + "55" : t.border)
-                  .text_size(10)
-                  .font_medium()
-                  .text_color(row.copied ? t.ansi2 : t.muted)
-                  .child(row.copied ? "Copied" : "Copy")
-              )
-          )
-      );
-    }
-
-    case "code-line": {
-      return div()
-        .w_full()
-        .min_w(0)
-        .pl(16)
-        .pr(22)
-        .child(
-          div()
-            .w_full()
-            .min_w(0)
-            .px(12)
-            .py(0.5)
-            .when(row.isFirst, (el) => el.pt(7))
-            .when(row.isLast, (el) => el.pb(8).rounded_b(6).border_b_1())
-            .border_x_1()
-            .border_color(t.border)
-            .bg(t.chrome)
-            .font_family(monoFamily)
-            .text_size(monoSize)
-            .text_color(row.dim ? t.dim : t.foreground)
-            .child(selectablePlainText(`${row.key}:cl`, row.text || " ", onSelectionChange))
-        );
-    }
-
-    case "file-link": {
-      if (inlineFileLinks) return null;
-      const link = row.link;
-      return attachRowClick(
-        div()
-          .id(`row-${row.key}`)
-          .w_full()
-          .min_w(0)
-          .pl(16)
-          .pr(22)
-          .py(1)
-          .when(row.isLast, (el) => el.pb(5))
-          .h(row.height)
-          .flex()
-          .items_center()
-          .cursor_pointer()
-          .child(
-            h_flex()
-              .max_w_full()
-              .h(20)
-              .px(8)
-              .gap(5)
-              .items_center()
-              .rounded(10)
-              .bg(t.accent + "14")
-              .border_1()
-              .border_color(t.accent + "33")
-              .text_size(11)
-              .child(div().flex_none().text_size(10).text_color(t.accent).child("↗"))
-              .child(div().min_w(0).truncate().font_medium().text_color(t.accent).child(link.label))
-          )
-      );
-    }
-
-    case "file-strip": {
-      if (inlineFileLinks) return null;
-      const links = Array.isArray(row.links) ? row.links : [];
-      return attachRowClick(
-        div()
-          .id(`row-${row.key}`)
-          .w_full()
-          .min_w(0)
-          .pl(16)
-          .pr(22)
-          .py(3)
-          .h(row.height)
-          .overflow_hidden()
-          .flex()
-          .items_center()
-          .cursor_pointer()
-          .child(
-            h_flex()
-              .w_full()
-              .flex_wrap()
-              .gap(4)
-              .items_center()
-              .child(
-                div()
-                  .flex_none()
-                  .w(12)
-                  .text_size(10)
-                  .text_color(t.dim)
-                  .child(row.expanded ? "▾" : "▸")
-              )
-              .children(
-                links.map((link) =>
-                  h_flex()
-                    .max_w_full()
-                    .h(20)
-                    .px(7)
-                    .items_center()
-                    .rounded(10)
-                    .bg(row.expanded ? t.raised : t.accent + "14")
-                    .border_1()
-                    .border_color(row.expanded ? t.border : t.accent + "33")
-                    .text_size(11)
-                    .child(
-                      div()
-                        .min_w(0)
-                        .truncate()
-                        .font_medium()
-                        .text_color(row.expanded ? t.muted : t.accent)
-                        .child(link.label)
-                    )
-                )
-              )
-          )
-      );
-    }
-
-    case "tool-hdr": {
-      const tone = statusTone(row.status, t);
-      return attachRowClick(
-        div()
-          .id(`row-${row.key}`)
-          .w_full()
-          .min_w(0)
-          .pl(16)
-          .pr(22)
-          .min_h(row.height)
-          .flex()
-          .items_center()
-          .cursor_pointer()
-          .child(
-            h_flex()
-              .w_full()
-              .min_w(0)
-              .min_h(28)
-              .px(10)
-              .py(5)
-              .gap(7)
-              .items_start()
-              .rounded_t(6)
-              .when(row.isLast, (el) => el.rounded_b(6).border_b_1())
-              .bg(tone.bg)
-              .border_t_1()
-              .border_x_1()
-              .border_color(tone.border)
-              .text_size(12)
-              .child(div().flex_none().w(10).pt(2).text_size(10.5).text_color(t.dim).child(row.expanded ? "▾" : "▸"))
-              .when(row.status === "running", (el) =>
-                el.child(
-                  div()
-                    .flex_none()
-                    .pt(3)
-                    .child(
-                      svg("mods/workspace-chrome/spinner.svg")
-                        .size(11)
-                        .flex_none()
-                        .text_color(tone.dot)
-                        .spin(900)
-                    )
-                )
-              )
-              .when(row.status !== "running", (el) =>
-                el.child(
-                  div()
-                    .flex_none()
-                    .pt(6)
-                    .child(div().size(6).rounded(3).bg(tone.dot))
-                )
-              )
-              .child(
-                div()
-                  .flex_none()
-                  .font_semibold()
-                  .text_color(row.status === "error" ? tone.label : row.status === "running" ? tone.label : t.foreground)
-                  .child(row.toolName)
-              )
-              .when(Boolean(row.summary), (el) =>
-                el.child(
-                  div()
-                    .flex_1()
-                    .min_w(0)
-                    .font_family(monoFamily)
-                    .text_size(11.5)
-                    .text_color(t.muted)
-                    .when(!row.expanded, (s) => s.overflow_hidden().whitespace_nowrap().text_ellipsis())
-                    .child(selectablePlainText(`${row.key}:sum`, row.summary, onSelectionChange))
-                )
-              )
-              .when(!row.summary, (el) => el.child(div().flex_1()))
-              .when(Number.isInteger(row.exitCode) && row.exitCode !== 0, (el) =>
-                el.child(
-                  div()
-                    .flex_none()
-                    .pt(1)
                     .px(5)
                     .h(16)
                     .flex()
                     .items_center()
                     .rounded(4)
-                    .bg(t.ansi1 + "28")
-                    .text_size(10)
+                    .bg(delivery === "steer" ? t.ansi3 + "24" : t.ansi6 + "24")
+                    .text_size(9.5)
                     .font_semibold()
-                    .text_color(t.ansi1)
-                    .child(`exit ${row.exitCode}`)
+                    .text_color(delivery === "steer" ? t.ansi3 : t.ansi6)
+                    .child(delivery === "steer" ? "STEER" : "FOLLOW-UP")
                 )
-              )
-              .when(Boolean(row.durationText), (el) =>
-                el.child(
-                  div()
-                    .flex_none()
-                    .pt(1)
-                    .text_size(10.5)
-                    .text_color(t.dim)
-                    .child(row.durationText)
-                )
-              )
+            )
           )
-      );
-    }
-
-    case "tool-file": {
-      const tone = statusTone(row.status, t);
-      return attachRowClick(
-        div()
-          .id(`row-${row.key}`)
-          .w_full()
-          .min_w(0)
-          .pl(16)
-          .pr(22)
-          .h(row.height)
-          .cursor_pointer()
           .child(
-            h_flex()
+            div()
               .w_full()
               .min_w(0)
-              .h_full()
-              .px(10)
-              .gap(6)
-              .items_center()
-              .when(row.isLast, (el) => el.rounded_b(6).border_b_1())
-              .bg(tone.bg)
-              .border_x_1()
-              .border_color(tone.border)
-              .text_size(11)
-              .child(div().flex_none().text_color(t.accent).child("↗"))
-              .child(div().flex_1().min_w(0).truncate().font_family(monoFamily).text_color(t.accent).child(folderDisplay(row.filePath, homeDir)))
-              .child(
-                div()
-                  .flex_none()
-                  .text_size(10)
-                  .text_color(t.dim)
-                  .child(isMediaFilePath(row.filePath) ? "open externally" : "open in nvim")
-              )
+              .font_family(ctx.monoFamily)
+              .text_size(ctx.fontSize)
+              .text_color(t.foreground)
+              .child(selectablePlainText(`${row.key}:u`, row.item?.text || "", ctx.onSelectionChange, row))
           )
       );
-    }
+  },
 
-    case "tool-diff": {
-      const tone = statusTone(row.status, t);
-      const d = row.diff || { kind: " ", num: "", text: "" };
-      const isAdd = d.kind === "+";
-      const isDel = d.kind === "-";
-      const isHunk = d.kind === "@";
-      const rowBg = isAdd ? t.ansi2 + "1f" : isDel ? t.ansi1 + "22" : isHunk ? t.surface : tone.bg;
-      const textColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : isHunk ? t.ansi6 || t.accent : t.muted;
-      const marker = isAdd ? "+" : isDel ? "-" : isHunk ? " " : " ";
-      return div()
+  "skill-hdr": (row, t, ctx) => {
+    const skillColor = t.cyan || t.ansi6 || t.accent;
+    return ctx.attachRowClick(
+      row.key,
+      div()
+        .id(`row-${row.key}`)
         .w_full()
         .min_w(0)
         .pl(16)
         .pr(22)
+        .min_h(row.height)
+        .flex()
+        .items_center()
+        .cursor_pointer()
         .child(
           h_flex()
             .w_full()
             .min_w(0)
-            .px(8)
-            .py(1)
+            .min_h(24)
+            .px(10)
+            .py(3)
+            .gap(7)
+            .items_center()
+            .rounded(6)
+            .bg(skillColor + "12")
+            .border_l_2()
+            .border_color(skillColor + "88")
+            .text_size(11.5)
+            .child(div().flex_none().w(10).text_size(10.5).text_color(skillColor).child(row.expanded ? "▾" : "▸"))
+            .child(
+              div()
+                .flex_none()
+                .px(5)
+                .h(16)
+                .flex()
+                .items_center()
+                .rounded(4)
+                .bg(skillColor + "20")
+                .text_size(9.5)
+                .font_semibold()
+                .text_color(skillColor)
+                .child("skill")
+            )
+            .child(div().flex_none().font_semibold().text_color(t.foreground).child(row.name || ""))
+            .when(Boolean(row.locationDisplay), (el) =>
+              el.child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .font_family(ctx.monoFamily)
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .child(row.locationDisplay)
+              )
+            )
+            .when(!row.locationDisplay, (el) => el.child(div().flex_1()))
+        )
+    );
+  },
+
+  "cot-hdr": (row, t, ctx) => {
+    const cotColor = t.purple || t.ansi5 || t.accent;
+    return ctx.attachRowClick(
+      row.key,
+      div()
+        .id(`row-${row.key}`)
+        .w_full()
+        .min_w(0)
+        .pl(16)
+        .pr(22)
+        .h(row.height)
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .h(22)
+            .px(10)
             .gap(6)
-            .items_start()
-            .when(row.isLast, (el) => el.rounded_b(6).border_b_1())
-            .bg(rowBg)
+            .items_center()
+            .rounded_t(5)
+            .when(row.collapsed, (el) => el.rounded_b(5))
+            .bg(cotColor + "10")
+            .border_l_2()
+            .border_color(cotColor + (row.streaming ? "cc" : "77"))
+            .text_size(11.5)
+            .text_color(t.dim)
+            .child(div().flex_none().w(10).text_color(cotColor).child(row.collapsed ? "▸" : "▾"))
+            .child(
+              div()
+                .flex_none()
+                .italic()
+                .font_medium()
+                .text_color(cotColor)
+                .when(Boolean(row.streaming), (el) =>
+                  el.loop("opacity", { from: 0.45, to: 1, period: 1400, easing: "ease-in-out" })
+                )
+                .child(row.streaming ? "Thinking…" : "Thinking")
+            )
+            .when(row.collapsed && Boolean(row.preview), (el) =>
+              el.child(div().flex_1().min_w(0).truncate().italic().text_color(t.dim).child(row.preview))
+            )
+            .when(!row.collapsed, (el) => el.child(div().flex_1()))
+            .child(div().flex_none().text_size(10).text_color(t.fgMuted || t.dim).child("Ctrl+T"))
+        )
+    );
+  },
+
+  "cot-line": (row, t, ctx) => {
+    const cotColor = t.purple || t.ansi5 || t.accent;
+    return div()
+      .w_full()
+      .min_w(0)
+      .pl(16)
+      .pr(22)
+      .child(
+        div()
+          .w_full()
+          .min_w(0)
+          .pl(12)
+          .pr(10)
+          .py(1)
+          .when(row.isLast, (el) => el.pb(6))
+          .bg(cotColor + "08")
+          .border_l_2()
+          .border_color(cotColor + "55")
+          .font_family(ctx.monoFamily)
+          .italic()
+          .text_size(ctx.fontSize - 1)
+          .text_color(t.dim)
+          .child(selectablePlainText(`${row.key}:c`, row.text || " ", ctx.onSelectionChange, row))
+      );
+  },
+
+  md: (row, t, ctx) => {
+    let tv = TextView.markdown(row.key, row.text || "")
+      .selectable(true)
+      .raw_html(false)
+      .w_full()
+      .min_w(0);
+    if (ctx.onSelectionChange) {
+      tv = tv.on_selection_change(ctx.onSelectionChange);
+    }
+    if (ctx.onLinkClick) {
+      tv = tv.on_link_click(ctx.onLinkClick);
+    }
+    return div()
+      .w_full()
+      .min_w(0)
+      .pl(16)
+      .pr(22)
+      .py(2)
+      .font_family(ctx.monoFamily)
+      .text_size(ctx.fontSize)
+      .text_color(t.foreground)
+      .child(tv);
+  },
+
+  "code-hdr": (row, t, ctx) =>
+    ctx.attachRowClick(
+      row.key,
+      div()
+        .id(`row-${row.key}`)
+        .w_full()
+        .min_w(0)
+        .pl(16)
+        .pr(22)
+        .h(row.height)
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .h(26)
+            .px(10)
+            .gap(8)
+            .items_center()
+            .rounded_t(6)
+            .bg(t.surface)
+            .border_t_1()
             .border_x_1()
-            .border_color(tone.border)
-            .font_family(monoFamily)
-            .text_size(monoSize - 0.5)
-            .child(div().w(34).flex_none().text_right().text_color(t.fgMuted || t.dim).child(d.num || ""))
-            .child(div().w(10).flex_none().font_semibold().text_color(textColor).child(marker))
+            .border_color(t.border)
+            .text_size(11)
             .child(
               div()
                 .flex_1()
                 .min_w(0)
-                .text_color(isHunk ? t.ansi6 || t.accent : isAdd || isDel ? t.foreground : t.muted)
-                .child(selectablePlainText(`${row.key}:td`, d.text || " ", onSelectionChange))
+                .truncate()
+                .font_family(ctx.monoFamily)
+                .text_color(t.ansi6 || t.dim)
+                .child(row.lang || "text")
             )
-        );
-    }
+            .child(
+              div()
+                .flex_none()
+                .px(7)
+                .h(18)
+                .flex()
+                .items_center()
+                .rounded(4)
+                .bg(row.copied ? t.ansi2 + "28" : t.raised)
+                .border_1()
+                .border_color(row.copied ? t.ansi2 + "55" : t.border)
+                .text_size(10)
+                .font_medium()
+                .text_color(row.copied ? t.ansi2 : t.muted)
+                .child(row.copied ? "Copied" : "Copy")
+            )
+        )
+    ),
 
-    case "tool-out": {
-      const tone = statusTone(row.status, t);
-      return div()
+  "code-line": (row, t, ctx) =>
+    div()
+      .w_full()
+      .min_w(0)
+      .pl(16)
+      .pr(22)
+      .child(
+        div()
+          .w_full()
+          .min_w(0)
+          .px(12)
+          .py(0.5)
+          .when(row.isFirst, (el) => el.pt(7))
+          .when(row.isLast, (el) => el.pb(8).rounded_b(6).border_b_1())
+          .border_x_1()
+          .border_color(t.border)
+          .bg(t.chrome)
+          .font_family(ctx.monoFamily)
+          .text_size(ctx.monoSize)
+          .text_color(row.dim ? t.dim : t.foreground)
+          .child(
+            row.dim
+              ? div().w_full().min_w(0).child(row.text || " ")
+              : selectablePlainText(`${row.key}:cl`, row.text || " ", ctx.onSelectionChange, row)
+          )
+      ),
+
+  "tool-hdr": (row, t, ctx) => {
+    const tone = statusTone(row.status, t);
+    return ctx.attachRowClick(
+      row.key,
+      div()
+        .id(`row-${row.key}`)
         .w_full()
         .min_w(0)
         .pl(16)
         .pr(22)
+        .min_h(row.height)
+        .flex()
+        .items_center()
+        .cursor_pointer()
         .child(
-          div()
+          h_flex()
             .w_full()
             .min_w(0)
-            .px(12)
-            .py(2)
-            .when(row.isFirst, (el) => el.pt(5))
-            .when(row.isLast, (el) => el.pb(5).rounded_b(6).border_b_1())
+            .min_h(28)
+            .px(10)
+            .py(5)
+            .gap(7)
+            .items_start()
+            .rounded_t(6)
+            .when(row.isLast, (el) => el.rounded_b(6).border_b_1())
+            .bg(tone.bg)
+            .border_t_1()
+            .border_x_1()
+            .border_color(tone.border)
+            .text_size(12)
+            .child(div().flex_none().w(10).pt(2).text_size(10.5).text_color(t.dim).child(row.expanded ? "▾" : "▸"))
+            .when(row.status === "running", (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .pt(3)
+                  .child(
+                    svg("mods/workspace-chrome/spinner.svg")
+                      .size(11)
+                      .flex_none()
+                      .text_color(tone.dot)
+                      .spin(900)
+                  )
+              )
+            )
+            .when(row.status !== "running", (el) =>
+              el.child(div().flex_none().pt(6).child(div().size(6).rounded(3).bg(tone.dot)))
+            )
+            .child(
+              div()
+                .flex_none()
+                .font_semibold()
+                .text_color(row.status === "error" || row.status === "running" ? tone.label : t.foreground)
+                .child(row.toolName)
+            )
+            .when(Boolean(row.summary), (el) =>
+              el.child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .font_family(ctx.monoFamily)
+                  .text_size(11.5)
+                  .text_color(t.muted)
+                  .when(!row.expanded, (s) =>
+                    s.overflow_hidden().whitespace_nowrap().text_ellipsis().child(row.summary)
+                  )
+                  .when(Boolean(row.expanded), (s) =>
+                    s.child(selectablePlainText(`${row.key}:sum`, row.summary, ctx.onSelectionChange, row, "_htmlSum"))
+                  )
+              )
+            )
+            .when(!row.summary, (el) => el.child(div().flex_1()))
+            .when(Number.isInteger(row.exitCode) && row.exitCode !== 0, (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .pt(1)
+                  .px(5)
+                  .h(16)
+                  .flex()
+                  .items_center()
+                  .rounded(4)
+                  .bg(t.ansi1 + "28")
+                  .text_size(10)
+                  .font_semibold()
+                  .text_color(t.ansi1)
+                  .child(`exit ${row.exitCode}`)
+              )
+            )
+            .when(Boolean(row.durationText), (el) =>
+              el.child(div().flex_none().pt(1).text_size(10.5).text_color(t.dim).child(row.durationText))
+            )
+        )
+    );
+  },
+
+  "tool-file": (row, t, ctx) => {
+    const tone = statusTone(row.status, t);
+    return ctx.attachRowClick(
+      row.key,
+      div()
+        .id(`row-${row.key}`)
+        .w_full()
+        .min_w(0)
+        .pl(16)
+        .pr(22)
+        .h(row.height)
+        .cursor_pointer()
+        .child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .h_full()
+            .px(10)
+            .gap(6)
+            .items_center()
+            .when(row.isLast, (el) => el.rounded_b(6).border_b_1())
             .bg(tone.bg)
             .border_x_1()
             .border_color(tone.border)
-            .font_family(monoFamily)
-            .text_size(monoSize - 0.5)
-            .text_color(row.status === "error" ? t.ansi1 : t.muted)
-            .child(selectablePlainText(`${row.key}:to`, row.text || " ", onSelectionChange))
-        );
-    }
+            .text_size(11)
+            .child(div().flex_none().text_color(t.accent).child("↗"))
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .font_family(ctx.monoFamily)
+                .text_color(t.accent)
+                .child(folderDisplay(row.filePath, ctx.homeDir))
+            )
+            .child(
+              div()
+                .flex_none()
+                .text_size(10)
+                .text_color(t.dim)
+                .child(isMediaFilePath(row.filePath) ? "open externally" : "open in nvim")
+            )
+        )
+    );
+  },
 
-    case "tool-more": {
-      const tone = statusTone(row.status, t);
-      return attachRowClick(
-        div()
-          .id(`row-${row.key}`)
+  "tool-diff": (row, t, ctx) => {
+    const tone = statusTone(row.status, t);
+    const d = row.diff || { kind: " ", num: "", text: "" };
+    const isAdd = d.kind === "+";
+    const isDel = d.kind === "-";
+    const isHunk = d.kind === "@";
+    const rowBg = isAdd ? t.ansi2 + "1f" : isDel ? t.ansi1 + "22" : isHunk ? t.surface : tone.bg;
+    const textColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : isHunk ? t.ansi6 || t.accent : t.muted;
+    const marker = isAdd ? "+" : isDel ? "-" : " ";
+    return div()
+      .w_full()
+      .min_w(0)
+      .pl(16)
+      .pr(22)
+      .child(
+        h_flex()
           .w_full()
           .min_w(0)
-          .pl(16)
-          .pr(22)
-          .h(row.height)
-          .cursor_pointer()
+          .px(8)
+          .py(1)
+          .gap(6)
+          .items_start()
+          .when(row.isLast, (el) => el.rounded_b(6).border_b_1())
+          .bg(rowBg)
+          .border_x_1()
+          .border_color(tone.border)
+          .font_family(ctx.monoFamily)
+          .text_size(ctx.monoSize - 0.5)
+          .child(div().w(34).flex_none().text_right().text_color(t.fgMuted || t.dim).child(d.num || ""))
+          .child(div().w(10).flex_none().font_semibold().text_color(textColor).child(marker))
           .child(
             div()
-              .w_full()
-              .h_full()
-              .px(12)
-              .flex()
-              .items_center()
-              .when(row.isLast, (el) => el.rounded_b(6).border_b_1())
-              .bg(tone.bg)
-              .border_x_1()
-              .border_color(tone.border)
-              .text_size(10.5)
-              .italic()
-              .text_color(t.dim)
-              .child(row.text)
+              .flex_1()
+              .min_w(0)
+              .text_color(isHunk ? t.ansi6 || t.accent : isAdd || isDel ? t.foreground : t.muted)
+              .child(selectablePlainText(`${row.key}:td`, d.text || " ", ctx.onSelectionChange, row))
           )
       );
-    }
+  },
 
-    case "media-card":
-      return attachRowClick(div().id(`row-${row.key}`).w_full().min_w(0).child(renderMediaCard(row, t)));
+  "tool-out": (row, t, ctx) => {
+    const tone = statusTone(row.status, t);
+    return div()
+      .w_full()
+      .min_w(0)
+      .pl(16)
+      .pr(22)
+      .child(
+        div()
+          .w_full()
+          .min_w(0)
+          .px(12)
+          .py(2)
+          .when(row.isFirst, (el) => el.pt(5))
+          .when(row.isLast, (el) => el.pb(5).rounded_b(6).border_b_1())
+          .bg(tone.bg)
+          .border_x_1()
+          .border_color(tone.border)
+          .font_family(ctx.monoFamily)
+          .text_size(ctx.monoSize - 0.5)
+          .text_color(row.status === "error" ? t.ansi1 : t.muted)
+          .child(selectablePlainText(`${row.key}:to`, row.text || " ", ctx.onSelectionChange, row))
+      );
+  },
 
-    case "usage-card":
-      return renderUsageCard(row, t, monoFamily);
-
-    case "notice": {
-      const color = row.level === "warning" ? t.ansi3 : row.level === "error" ? t.ansi1 : t.muted;
-      return div()
+  "tool-more": (row, t, ctx) => {
+    const tone = statusTone(row.status, t);
+    return ctx.attachRowClick(
+      row.key,
+      div()
+        .id(`row-${row.key}`)
         .w_full()
         .min_w(0)
         .pl(16)
         .pr(22)
-        .py(2)
+        .h(row.height)
+        .cursor_pointer()
         .child(
           div()
             .w_full()
-            .min_w(0)
-            .px(10)
-            .py(4)
-            .rounded(5)
-            .bg(color + "14")
-            .border_1()
-            .border_color(color + "33")
-            .font_family(monoFamily)
-            .text_size(11.5)
-            .text_color(color)
-            .child(selectablePlainText(`${row.key}:nt`, row.text || "", onSelectionChange))
-        );
-    }
+            .h_full()
+            .px(12)
+            .flex()
+            .items_center()
+            .when(row.isLast, (el) => el.rounded_b(6).border_b_1())
+            .bg(tone.bg)
+            .border_x_1()
+            .border_color(tone.border)
+            .text_size(10.5)
+            .italic()
+            .text_color(t.dim)
+            .child(row.text)
+        )
+    );
+  },
 
-    case "error": {
-      return div()
-        .w_full()
-        .min_w(0)
-        .pl(16)
-        .pr(22)
-        .py(2)
-        .child(
-          div()
-            .w_full()
-            .min_w(0)
-            .px(10)
-            .py(5)
-            .rounded(6)
-            .bg(t.ansi1 + "1a")
-            .border_1()
-            .border_color(t.ansi1 + "4d")
-            .font_family(monoFamily)
-            .text_size(12)
-            .text_color(t.ansi1)
-            .child(selectablePlainText(`${row.key}:er`, row.text || "", onSelectionChange))
-        );
-    }
+  "media-card": (row, t, ctx) =>
+    ctx.attachRowClick(row.key, div().id(`row-${row.key}`).w_full().min_w(0).child(renderMediaCard(row, t))),
 
-    default:
-      return div().h(row.height);
+  "usage-card": (row, t, ctx) => renderUsageCard(row, t, ctx.monoFamily),
+
+  notice: (row, t, ctx) => {
+    const color = row.level === "warning" ? t.ansi3 : row.level === "error" ? t.ansi1 : t.muted;
+    return div()
+      .w_full()
+      .min_w(0)
+      .pl(16)
+      .pr(22)
+      .py(2)
+      .child(
+        div()
+          .w_full()
+          .min_w(0)
+          .px(10)
+          .py(4)
+          .rounded(5)
+          .bg(color + "14")
+          .border_1()
+          .border_color(color + "33")
+          .font_family(ctx.monoFamily)
+          .text_size(11.5)
+          .text_color(color)
+          .child(selectablePlainText(`${row.key}:nt`, row.text || "", ctx.onSelectionChange, row))
+      );
+  },
+
+  error: (row, t, ctx) =>
+    div()
+      .w_full()
+      .min_w(0)
+      .pl(16)
+      .pr(22)
+      .py(2)
+      .child(
+        div()
+          .w_full()
+          .min_w(0)
+          .px(10)
+          .py(5)
+          .rounded(6)
+          .bg(t.ansi1 + "1a")
+          .border_1()
+          .border_color(t.ansi1 + "4d")
+          .font_family(ctx.monoFamily)
+          .text_size(12)
+          .text_color(t.ansi1)
+          .child(selectablePlainText(`${row.key}:er`, row.text || "", ctx.onSelectionChange, row))
+      ),
+};
+
+export function createRowRenderContext(opts = {}) {
+  const onRowClick = typeof opts.onRowClick === "function" ? opts.onRowClick : null;
+  return {
+    _isRowCtx: true,
+    fontSize: opts.fontSize || 13,
+    monoSize: opts.monoSize || 12,
+    monoFamily: opts.monoFamily || "FiraCode Nerd Font",
+    homeDir: opts.homeDir || "",
+    highlightedRowKey: opts.highlightedRowKey || null,
+    onLinkClick: typeof opts.onLinkClick === "function" ? opts.onLinkClick : null,
+    onSelectionChange: typeof opts.onSelectionChange === "function" ? opts.onSelectionChange : null,
+    attachRowClick: onRowClick
+      ? (key, el) => el.on_click((_e, cx) => onRowClick(key, cx))
+      : (_key, el) => el,
+  };
+}
+
+export function renderTimelineRow(row, t, opts = {}) {
+  const ctx = opts && opts._isRowCtx ? opts : createRowRenderContext(opts);
+  const fn = ROW_RENDERERS[row.kind];
+  const el = fn ? fn(row, t, ctx) : div().h(row.height);
+  if (ctx.highlightedRowKey && row.key === ctx.highlightedRowKey) {
+    return div()
+      .w_full()
+      .min_w(0)
+      .bg(t.accent + "1a")
+      .border_l_2()
+      .border_color(t.accent)
+      .child(el);
   }
+  return el;
 }

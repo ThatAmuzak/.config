@@ -9,12 +9,12 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createPiRpcAdapter, normalizeHistory } from "../src/adapters/pi-rpc.mjs";
+import { PiRpcAdapter, normalizeHistory } from "../src/adapters/pi-rpc.mjs";
 import { DeltaCoalescer } from "../src/coalescer.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { startDaemon } from "../src/daemon.mjs";
 import { emitFileEvent, resolveEditedPath } from "../src/file-events.mjs";
-import { attachJsonlLineReader, serializeJsonLine } from "../src/jsonl.mjs";
+import { attachJsonlLineReader } from "../src/jsonl.mjs";
 import {
   persistBase64Media,
   probeImageDimensions,
@@ -228,7 +228,7 @@ test("JSONL reader handles U+2028, U+2029, CRLF, and split UTF-8 chunks", () => 
   attachJsonlLineReader(stream, (line) => lines.push(line));
 
   const payload = { text: "line\u2028sep\u2029emoji😀" };
-  const raw = Buffer.from(serializeJsonLine(payload).replace("\n", "\r\n"), "utf8");
+  const raw = Buffer.from(`${JSON.stringify(payload)}\r\n`, "utf8");
   const mid = Math.floor(raw.length / 2);
   stream.write(raw.subarray(0, mid));
   stream.write(raw.subarray(mid));
@@ -626,10 +626,10 @@ test("WS protocol handles extension_ui_request, diffs, file-events, no-dup user 
   const fakeRpcPath = path.join(dir, "fake-rpc.mjs");
 
   const fakeRpcCode = `
-import { attachJsonlLineReader, serializeJsonLine } from ${JSON.stringify(
+import { attachJsonlLineReader } from ${JSON.stringify(
     new URL("../src/jsonl.mjs", import.meta.url).href
   )};
-const write = (obj) => process.stdout.write(serializeJsonLine(obj));
+const write = (obj) => process.stdout.write(\`\${JSON.stringify(obj)}\\n\`);
 const state = {
   model: { id: "mock-1", name: "Mock 1", provider: "mock", contextWindow: 10000, maxTokens: 2048, reasoning: true },
   thinkingLevel: "medium",
@@ -723,7 +723,7 @@ attachJsonlLineReader(process.stdin, (line) => {
     port: 0,
     coalesceMs: 15,
     adapterFactory: (ctx) =>
-      createPiRpcAdapter({
+      new PiRpcAdapter({
         ...ctx,
         internal: { spawnCommand: process.execPath, spawnArgs: [fakeRpcPath] },
       }),
@@ -1196,7 +1196,7 @@ rl.on("line", (line) => {
     port: 0,
     coalesceMs: 0,
     adapterFactory: (ctx) =>
-      createPiRpcAdapter({
+      new PiRpcAdapter({
         ...ctx,
         internal: { spawnCommand: process.execPath, spawnArgs: [fakeRpcPath] },
       }),
@@ -1477,7 +1477,7 @@ rl.on("line", (line) => {
   fs.writeFileSync(fakeRpcPath, fakeRpcCode, "utf8");
 
   const events = [];
-  const adapter = createPiRpcAdapter({
+  const adapter = new PiRpcAdapter({
     id: "pi-aq-1",
     cwd: dir,
     config: { daemonVersion: "0.1.0" },

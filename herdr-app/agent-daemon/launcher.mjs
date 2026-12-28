@@ -2,8 +2,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { loadConfig } from "./src/config.mjs";
+import { parseArgs as parseCliArgs } from "node:util";
+import { computeDaemonCodeMtime, loadConfig } from "./src/config.mjs";
 import { startDaemon } from "./src/daemon.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -58,30 +60,21 @@ function forceKillPid(pid) {
   }
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 1500) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  if (typeof timer.unref === "function") timer.unref();
-  try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 async function probeHealth(state, timeoutMs = 1000) {
   if (!state?.httpUrl || !Number.isInteger(state.pid) || !state.token) return null;
   if (!isPidAlive(state.pid)) return null;
   try {
-    const res = await fetchWithTimeout(
-      `${state.httpUrl}/health`,
-      { headers: { Authorization: `Bearer ${state.token}` } },
-      timeoutMs
-    );
+    const res = await fetch(`${state.httpUrl}/health`, {
+      headers: { Authorization: `Bearer ${state.token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     if (!res.ok) return null;
     const data = await res.json();
     if (!data?.ok || data.pid !== state.pid) return null;
-    return state;
+    const codeMtime = Number.isFinite(data.codeMtime) ? data.codeMtime : state.codeMtime || 0;
+    const sessionCount = Number.isInteger(data.sessionCount) ? data.sessionCount : 0;
+    const stale = !codeMtime || computeDaemonCodeMtime() > codeMtime;
+    return { ...state, codeMtime, sessionCount, stale };
   } catch {
     return null;
   }
@@ -132,10 +125,6 @@ function releaseLock(lockFile, fd) {
   }
 }
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 async function waitForDaemon(stateFile, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -151,8 +140,15 @@ async function waitForDaemon(stateFile, timeoutMs = 8000) {
 
 export async function ensureDaemonRunning(options = {}) {
   const effectiveEnv = { ...process.env };
-  if (options.dataDir) effectiveEnv.AGENT_DAEMON_DATA_DIR = options.dataDir;
-  if (options.appHome) effectiveEnv.HERDR_APP_HOME = options.appHome;
+  if (options.dataDir) {
+    effectiveEnv.AGENT_DAEMON_DATA_DIR = options.dataDir;
+    if (!options.mobileTokensFile) delete effectiveEnv.AGENT_DAEMON_MOBILE_TOKENS_FILE;
+    if (!options.mediaCacheDir) delete effectiveEnv.AGENT_DAEMON_MEDIA_CACHE_DIR;
+  }
+  if (options.appHome) {
+    effectiveEnv.HERDR_APP_HOME = options.appHome;
+    if (!options.fileEventsPath) delete effectiveEnv.AGENT_DAEMON_FILE_EVENTS;
+  }
   if (options.piDir) effectiveEnv.PI_CODING_AGENT_DIR = options.piDir;
   if (options.mediaCacheDir) effectiveEnv.AGENT_DAEMON_MEDIA_CACHE_DIR = options.mediaCacheDir;
   if (options.mobileTokensFile) effectiveEnv.AGENT_DAEMON_MOBILE_TOKENS_FILE = options.mobileTokensFile;
@@ -160,7 +156,9 @@ export async function ensureDaemonRunning(options = {}) {
   fs.mkdirSync(config.dataDir, { recursive: true });
 
   const existing = await probeHealth(readState(config.stateFile));
-  if (existing) return existing;
+  if (existing && (!existing.stale || existing.sessionCount > 0 || options.autoRestartIfStale === false)) {
+    return existing;
+  }
 
   const lockFd = acquireLock(config.lockFile);
   if (lockFd === null) {
@@ -169,7 +167,12 @@ export async function ensureDaemonRunning(options = {}) {
 
   try {
     const rechecked = await probeHealth(readState(config.stateFile));
-    if (rechecked) return rechecked;
+    if (rechecked) {
+      if (!rechecked.stale || rechecked.sessionCount > 0 || options.autoRestartIfStale === false) {
+        return rechecked;
+      }
+      await stopDaemon(config);
+    }
 
     try {
       if (fs.existsSync(config.stateFile)) fs.unlinkSync(config.stateFile);
@@ -216,18 +219,15 @@ async function stopDaemon(config) {
 
   let shutdownRequested = false;
   try {
-    const res = await fetchWithTimeout(
-      `${state.httpUrl}/shutdown`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${state.token}`,
-          "Content-Type": "application/json",
-        },
-        body: "{}",
+    const res = await fetch(`${state.httpUrl}/shutdown`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${state.token}`,
+        "Content-Type": "application/json",
       },
-      2000
-    );
+      body: "{}",
+      signal: AbortSignal.timeout(2000),
+    });
     shutdownRequested = res.ok;
   } catch {
     // Fall through to PID check and force kill if needed.
@@ -256,17 +256,22 @@ async function stopDaemon(config) {
 }
 
 function parseArgs(argv) {
-  const opts = { mode: "ensure", port: undefined };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--status") opts.mode = "status";
-    else if (a === "--stop") opts.mode = "stop";
-    else if (a === "--foreground") opts.mode = "foreground";
-    else if (a === "--port" && argv[i + 1]) {
-      opts.port = Number.parseInt(argv[++i], 10);
-    }
-  }
-  return opts;
+  const { values } = parseCliArgs({
+    args: argv,
+    strict: false,
+    options: {
+      status: { type: "boolean" },
+      stop: { type: "boolean" },
+      foreground: { type: "boolean" },
+      port: { type: "string" },
+    },
+  });
+  let mode = "ensure";
+  if (values.status) mode = "status";
+  else if (values.stop) mode = "stop";
+  else if (values.foreground) mode = "foreground";
+  const port = typeof values.port === "string" ? Number.parseInt(values.port, 10) : undefined;
+  return { mode, port };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);

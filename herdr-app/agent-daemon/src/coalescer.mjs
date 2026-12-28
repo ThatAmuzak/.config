@@ -3,7 +3,7 @@
 
 export class DeltaCoalescer {
   constructor(windowMs, emit) {
-    this.windowMs = Math.max(0, Number.isFinite(windowMs) ? windowMs : 33);
+    this.windowMs = Math.max(0, Number.isFinite(windowMs) ? windowMs : 16);
     this.emit = emit;
     this.timer = null;
     this.buffer = [];

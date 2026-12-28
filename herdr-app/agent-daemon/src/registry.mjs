@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import os from "node:os";
+import path from "node:path";
 import { DeltaCoalescer } from "./coalescer.mjs";
 import {
   clampConversationLimit,
@@ -8,6 +10,7 @@ import {
 import { emitFileEvent } from "./file-events.mjs";
 import { expandAttachmentsForPrompt } from "./clipboard.mjs";
 import { makeEvent } from "./protocol.mjs";
+import { ensureHerdrSpace } from "./spaces.mjs";
 import { SessionTimeline } from "./timeline.mjs";
 
 const ALLOWED_SESSION_OPTIONS = new Set([
@@ -35,8 +38,82 @@ const ALLOWED_SESSION_OPTIONS = new Set([
   "isSubagent",
   "parent",
   "space",
+  "spaceName",
+  "paneId",
   "template",
 ]);
+
+const AUTO_TITLE_MAX_LEN = 48;
+const SPACE_NAME_START_WAIT_MS = 500;
+const SPACE_CREATE_START_WAIT_MS = 3500;
+
+export function normalizeSessionCwd(rawCwd, homeDir = os.homedir()) {
+  if (typeof rawCwd !== "string") return undefined;
+  let trimmed = rawCwd.trim();
+  if (!trimmed) return undefined;
+  if (process.platform === "win32") {
+    const winDrive = /^\/([A-Za-z]:[\\/].*)$/.exec(trimmed);
+    if (winDrive) trimmed = winDrive[1];
+  }
+  const baseHome = path.resolve(homeDir || os.homedir());
+  if (trimmed === "~") {
+    return baseHome;
+  }
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.resolve(baseHome, trimmed.slice(2));
+  }
+  if (path.isAbsolute(trimmed)) {
+    return path.resolve(trimmed);
+  }
+  return path.resolve(baseHome, trimmed);
+}
+
+export function deriveTitleFromPrompt(rawText, maxLen = AUTO_TITLE_MAX_LEN) {
+  let text = String(rawText ?? "").replace(/\r\n/g, "\n").trim();
+  if (!text) return "";
+
+  const hcWrap = /^<hc\b[^>]*>([\s\S]*?)<\/hc>$/i.exec(text);
+  if (hcWrap) {
+    text = hcWrap[1].trim();
+  }
+
+  const expandedSkill = /^<skill\s+name="([^"]+)"[^>]*>[\s\S]*?<\/skill>(?:\s*([\s\S]*))?$/i.exec(text);
+  if (expandedSkill) {
+    text = (expandedSkill[2] || "").trim() || expandedSkill[1].trim();
+  }
+
+  const skillCmd = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/i.exec(text);
+  if (skillCmd) {
+    text = (skillCmd[2] || "").trim() || skillCmd[1].trim();
+  }
+
+  text = text.replace(/\[Attached [^\]]+\]/gi, " ");
+
+  const firstMeaningfulLine =
+    text
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => line.length > 0 && !line.startsWith("```")) || "";
+
+  let cleaned = firstMeaningfulLine
+    .replace(/^#+\s+/, "")
+    .replace(/^[-*•>]+\s+/, "")
+    .replace(/\s+/g, " ")
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .trim();
+
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLen) return cleaned;
+
+  const limit = Math.max(8, maxLen - 1);
+  let cut = cleaned.slice(0, limit);
+  const lastSpace = cut.lastIndexOf(" ");
+  if (lastSpace >= Math.floor(limit * 0.5)) {
+    cut = cut.slice(0, lastSpace);
+  }
+  cut = cut.replace(/[,;:.!?\-–—/\s]+$/, "").trim();
+  return cut ? `${cut}…` : `${cleaned.slice(0, limit).trim()}…`;
+}
 
 function normalizeTools(value) {
   if (Array.isArray(value)) {
@@ -82,10 +159,19 @@ export function sanitizeSessionOptions(raw = {}) {
         if (lower === "true") clean.skipPermissions = true;
         else if (lower === "false") clean.skipPermissions = false;
       }
+    } else if (key === "cwd") {
+      const normalizedCwd = normalizeSessionCwd(raw.cwd);
+      if (normalizedCwd) clean.cwd = normalizedCwd;
     } else if (key === "tools") {
       const normalized = normalizeTools(raw.tools);
       if (normalized && normalized.length > 0) clean.tools = normalized;
-    } else if (key === "parent" || key === "space" || key === "template") {
+    } else if (
+      key === "parent" ||
+      key === "space" ||
+      key === "spaceName" ||
+      key === "paneId" ||
+      key === "template"
+    ) {
       if (typeof raw[key] === "string" && raw[key].trim()) clean[key] = raw[key].trim();
     } else {
       clean[key] = raw[key];
@@ -216,8 +302,14 @@ export class SessionRegistry {
       throw new Error(`Session already exists: ${id}`);
     }
 
-    const cwd = options.cwd || process.cwd();
+    const cwd = normalizeSessionCwd(options.cwd) || path.resolve(process.cwd());
     const terminalId = typeof options.terminalId === "string" ? options.terminalId.trim() : "";
+    const initialSpace = options.space || null;
+    const initialSpaceName = options.spaceName || null;
+    const origin =
+      typeof internal.origin === "string" && internal.origin.trim()
+        ? internal.origin.trim()
+        : null;
     const timeline = new SessionTimeline({
       id,
       harness,
@@ -226,10 +318,23 @@ export class SessionRegistry {
       name: options.name || "",
       isSubagent: Boolean(options.isSubagent),
       parent: options.parent || null,
-      space: options.space || null,
+      space: initialSpace,
+      spaceName: initialSpaceName,
+      paneId: options.paneId || null,
+      origin,
       template: options.template || null,
     });
     const subscribers = new Set();
+
+    const spaceLookup =
+      (initialSpace && !initialSpaceName) || (!initialSpace && initialSpaceName)
+        ? ensureHerdrSpace({
+            space: initialSpace,
+            spaceName: initialSpaceName,
+            folder: cwd,
+            config: this.config,
+          }).catch(() => ({ space: initialSpace, spaceName: initialSpaceName, created: false }))
+        : null;
 
     const broadcast = (message) => {
       const payload = JSON.stringify(message);
@@ -266,11 +371,104 @@ export class SessionRegistry {
       return String(m.ref || m.id || "");
     };
 
+    const maybeAutoTitle = async () => {
+      if (
+        entry.closing ||
+        entry.autoTitled ||
+        entry.autoTitleInFlight ||
+        timeline.meta.isSubagent ||
+        timeline.meta.sessionName
+      ) {
+        return;
+      }
+      entry.autoTitleInFlight = true;
+      try {
+        let resolvedTitle = null;
+
+        // 1. Try querying the backend for a server/extension-generated title.
+        const nativeId = timeline.meta.nativeSessionId;
+        if (nativeId && typeof entry.adapter.listConversations === "function") {
+          try {
+            const list = await entry.adapter.listConversations(entry.cwd, 20);
+            if (Array.isArray(list)) {
+              const matched = list.find(
+                (c) => c && (c.sessionId === nativeId || c.id === nativeId)
+              );
+              if (matched && matched.hasTitle !== false && typeof matched.title === "string") {
+                const candidate = matched.title.trim();
+                if (
+                  candidate &&
+                  candidate !== nativeId &&
+                  candidate !== nativeId.slice(0, 12)
+                ) {
+                  resolvedTitle = candidate;
+                }
+              }
+            }
+          } catch {
+            // Non-fatal: fall through to prompt-derived fallback.
+          }
+        } else if (typeof entry.adapter.getState === "function") {
+          try {
+            const st = await entry.adapter.getState();
+            if (typeof st?.sessionName === "string" && st.sessionName.trim()) {
+              resolvedTitle = st.sessionName.trim();
+            }
+          } catch {
+            // Non-fatal: fall through to prompt-derived fallback.
+          }
+        }
+
+        if (entry.closing || timeline.meta.sessionName) return;
+
+        if (resolvedTitle) {
+          entry.autoTitled = true;
+          if (entry.adapter && "sessionName" in entry.adapter && !entry.adapter.sessionName) {
+            entry.adapter.sessionName = resolvedTitle;
+          }
+          onAdapterEvent({ type: "state_update", sessionName: resolvedTitle });
+          coalescer.flush();
+          return;
+        }
+
+        // 2. Fallback: derive a concise readable title from the first user prompt.
+        const firstUser = timeline.items.find(
+          (it) => it && it.role === "user" && typeof it.text === "string" && it.text.trim().length > 0
+        );
+        const derived = firstUser ? deriveTitleFromPrompt(firstUser.text) : "";
+        if (!derived || entry.closing || timeline.meta.sessionName) return;
+
+        entry.autoTitled = true;
+        if (entry.harness === "pi" && typeof entry.adapter.setSessionName === "function") {
+          try {
+            await entry.adapter.setSessionName(derived);
+            coalescer.flush();
+          } catch {
+            // Fall through to emitting state_update directly.
+          }
+        }
+        if (!entry.closing && !timeline.meta.sessionName) {
+          if (entry.adapter && "sessionName" in entry.adapter && !entry.adapter.sessionName) {
+            entry.adapter.sessionName = derived;
+          }
+          onAdapterEvent({ type: "state_update", sessionName: derived });
+          coalescer.flush();
+        }
+      } finally {
+        entry.autoTitleInFlight = false;
+      }
+    };
+
     const emitCanonical = (rawEvent) => {
       const prevStatus = timeline.meta.status;
       const prevName = timeline.meta.sessionName;
       const prevModel = modelKey(timeline.meta.model);
       const prevSpace = timeline.meta.space;
+      const prevSpaceName = timeline.meta.spaceName;
+
+      if (rawEvent.type === "session_reset") {
+        entry.autoTitled = false;
+      }
 
       const sequenced = timeline.apply(rawEvent);
       if (Array.isArray(rawEvent.availableModels) && rawEvent.availableModels.length > 0) {
@@ -318,14 +516,21 @@ export class SessionRegistry {
           });
         } else {
           const statusChanged = timeline.meta.status !== prevStatus;
-          const metaChanged =
+          const nameChanged = timeline.meta.sessionName !== prevName;
+          const spaceChanged =
+            timeline.meta.space !== prevSpace || timeline.meta.spaceName !== prevSpaceName;
+          const modelChanged =
             (rawEvent.type === "session_ready" ||
               rawEvent.type === "state_update" ||
               rawEvent.type === "session_reset") &&
-            (timeline.meta.sessionName !== prevName ||
-              modelKey(timeline.meta.model) !== prevModel ||
-              timeline.meta.space !== prevSpace);
-          if (statusChanged || rawEvent.type === "request_resolved" || metaChanged) {
+            modelKey(timeline.meta.model) !== prevModel;
+          if (
+            statusChanged ||
+            rawEvent.type === "request_resolved" ||
+            nameChanged ||
+            spaceChanged ||
+            modelChanged
+          ) {
             this.broadcastLobby({
               kind: "session_updated",
               ts,
@@ -333,6 +538,21 @@ export class SessionRegistry {
             });
           }
         }
+      }
+
+      if (
+        rawEvent.type === "turn_completed" &&
+        !rawEvent.aborted &&
+        !rawEvent.error &&
+        !entry.closing &&
+        !timeline.meta.isSubagent &&
+        !timeline.meta.sessionName &&
+        !entry.autoTitled &&
+        !entry.autoTitleInFlight
+      ) {
+        setImmediate(() => {
+          void maybeAutoTitle();
+        });
       }
 
       if (rawEvent.type === "session_closed" || (rawEvent.type === "error" && rawEvent.fatal)) {
@@ -381,7 +601,7 @@ export class SessionRegistry {
           fileEventsPath: this.config.fileEventsPath,
           terminal: terminalId,
           sessionId: id,
-          space: typeof options.space === "string" ? options.space : "",
+          space: timeline.meta.space || "",
           rawPath,
           cwd: editCwd || cwd,
         });
@@ -415,6 +635,8 @@ export class SessionRegistry {
       emitDeferredQueueUpdate,
       closing: false,
       readyForLobby: false,
+      autoTitled: Boolean(timeline.meta.sessionName),
+      autoTitleInFlight: false,
     };
 
     this.sessions.set(id, entry);
@@ -422,6 +644,52 @@ export class SessionRegistry {
     try {
       await adapter.start();
       coalescer.flush();
+      if (
+        spaceLookup &&
+        timeline.meta.space === initialSpace &&
+        timeline.meta.spaceName === initialSpaceName
+      ) {
+        const waitMs =
+          !initialSpace && initialSpaceName
+            ? Number.isFinite(this.config.herdrSpaceCreateWaitMs) && this.config.herdrSpaceCreateWaitMs > 0
+              ? this.config.herdrSpaceCreateWaitMs
+              : SPACE_CREATE_START_WAIT_MS
+            : SPACE_NAME_START_WAIT_MS;
+        let timer = null;
+        const resolved = await Promise.race([
+          spaceLookup,
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(undefined), waitMs);
+            if (typeof timer.unref === "function") timer.unref();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (resolved && typeof resolved === "object") {
+          if (resolved.space) timeline.meta.space = resolved.space;
+          if (resolved.spaceName) timeline.meta.spaceName = resolved.spaceName;
+        } else if (resolved === undefined) {
+          void spaceLookup.then((late) => {
+            if (
+              entry.closing ||
+              !late ||
+              typeof late !== "object" ||
+              timeline.meta.space !== initialSpace ||
+              timeline.meta.spaceName !== initialSpaceName
+            ) {
+              return;
+            }
+            const patch = {};
+            if (late.space && late.space !== timeline.meta.space) patch.space = late.space;
+            if (late.spaceName && late.spaceName !== timeline.meta.spaceName) {
+              patch.spaceName = late.spaceName;
+            }
+            if (Object.keys(patch).length > 0) {
+              onAdapterEvent({ type: "state_update", ...patch });
+              coalescer.flush();
+            }
+          });
+        }
+      }
       entry.readyForLobby = true;
       const summary = entry.timeline.getSummary();
       this.broadcastLobby({
@@ -551,10 +819,11 @@ export class SessionRegistry {
         return { delivered: true, queued: true, via: "daemon", sessionId, deliverAs, method: "queued" };
       }
       case "abort": {
-        const hadDeferred = entry.deferredMessages.length > 0;
-        entry.deferredMessages.length = 0;
         const res = await adapter.abort();
-        if (hadDeferred) entry.emitDeferredQueueUpdate();
+        if (entry.deferredMessages.length > 0) {
+          entry.deferredMessages.length = 0;
+          entry.emitDeferredQueueUpdate();
+        }
         return res;
       }
       case "clear_queue": {
@@ -587,8 +856,56 @@ export class SessionRegistry {
         );
       case "new_session":
         return adapter.newSession();
+      case "get_tree":
+        if (typeof adapter.getTree === "function") {
+          return adapter.getTree();
+        }
+        throw new Error(`Session tree is not supported by harness: ${entry.harness}`);
+      case "navigate_tree":
+        if (typeof adapter.navigateTree === "function") {
+          return adapter.navigateTree(payload.targetId ?? payload.entryId, payload);
+        }
+        throw new Error(`Session tree navigation is not supported by harness: ${entry.harness}`);
       case "set_session_name":
         return adapter.setSessionName(payload.name);
+      case "set_space": {
+        const rawSpace =
+          typeof payload.space === "string" && payload.space.trim()
+            ? payload.space.trim()
+            : null;
+        const rawSpaceName =
+          typeof payload.spaceName === "string" && payload.spaceName.trim()
+            ? payload.spaceName.trim()
+            : null;
+        let nextSpace = null;
+        let nextSpaceName = null;
+        if (rawSpace || rawSpaceName) {
+          const ensured = await ensureHerdrSpace({
+            space: rawSpace,
+            spaceName: rawSpaceName,
+            folder: entry.cwd,
+            config: this.config,
+          });
+          nextSpace = ensured.space;
+          nextSpaceName = ensured.spaceName;
+        }
+        if (
+          entry.timeline.meta.space !== nextSpace ||
+          entry.timeline.meta.spaceName !== nextSpaceName
+        ) {
+          entry.coalescer.push(
+            makeEvent(sessionId, "state_update", {
+              space: nextSpace,
+              spaceName: nextSpaceName,
+            })
+          );
+          entry.coalescer.flush();
+        }
+        return {
+          space: entry.timeline.meta.space,
+          spaceName: entry.timeline.meta.spaceName,
+        };
+      }
       case "list_conversations":
         if (typeof adapter.listConversations === "function") {
           const limit = clampConversationLimit(payload.limit);
@@ -612,6 +929,13 @@ export class SessionRegistry {
     entry.coalescer.dispose();
     this.sessions.delete(sessionId);
 
+    const childIds = [];
+    for (const [cid, child] of this.sessions.entries()) {
+      if (!child.closing && child.timeline?.meta?.parent === sessionId) {
+        childIds.push(cid);
+      }
+    }
+
     try {
       await entry.adapter.close();
     } finally {
@@ -623,6 +947,9 @@ export class SessionRegistry {
         session: entry.timeline.getSummary(),
       });
       entry.subscribers.clear();
+    }
+    if (childIds.length > 0) {
+      await Promise.allSettled(childIds.map((cid) => this.closeSession(cid)));
     }
     return true;
   }

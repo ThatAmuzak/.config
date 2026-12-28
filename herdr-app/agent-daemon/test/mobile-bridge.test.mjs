@@ -8,19 +8,25 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.mjs";
-import { createAgyAcpAdapter } from "../src/adapters/agy-acp.mjs";
+import { AgyAcpAdapter } from "../src/adapters/agy-acp.mjs";
 import { startDaemon } from "../src/daemon.mjs";
 import {
   persistBase64Media,
   resolveLocalMediaFile,
 } from "../src/media.mjs";
 import {
+  authenticateMobileToken,
   createMobileToken,
   listMobileTokens,
   revokeMobileToken,
-  verifyMobileToken,
 } from "../src/mobile-tokens.mjs";
 import { encodeQr, renderQrUnicode, rsComputeRemainder } from "../src/qr.mjs";
+import { deriveTitleFromPrompt, normalizeSessionCwd } from "../src/registry.mjs";
+import {
+  clearSpacesCache,
+  parseCreateSpaceOutput,
+  parseHerdrSpacesOutput,
+} from "../src/spaces.mjs";
 import { SessionTimeline } from "../src/timeline.mjs";
 import { isAllowedHost, isAllowedOrigin } from "../src/ws.mjs";
 
@@ -406,8 +412,8 @@ test("mobile tokens lifecycle, live reload without daemon restart, and pair-mobi
     // Verify plaintext token is not stored on disk
     const rawDisk = fs.readFileSync(tokensFile, "utf8");
     assert.equal(rawDisk.includes(created.token), false);
-    assert.equal(verifyMobileToken(created.token, tokensFile), true);
-    assert.equal(verifyMobileToken("km_wrong", tokensFile), false);
+    assert.equal(authenticateMobileToken(created.token, tokensFile).ok, true);
+    assert.equal(authenticateMobileToken("km_wrong", tokensFile).ok, false);
 
     // HTTP & WS accept newly created mobile token immediately without restart
     const resOk = await fetch(`${daemon.state.httpUrl}/sessions`, {
@@ -433,7 +439,10 @@ test("mobile tokens lifecycle, live reload without daemon restart, and pair-mobi
     assert.equal(resRevoked.status, 401);
 
     // CLI pair-mobile.mjs (--json, --set-port, --list, --revoke)
-    const cliEnv = { ...process.env, AGENT_DAEMON_DATA_DIR: dir };
+    const cliEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => !k.startsWith("AGENT_DAEMON_"))
+    );
+    cliEnv.AGENT_DAEMON_DATA_DIR = dir;
     const pairOut = spawnSync(
       process.execPath,
       [pairCliPath, "--label", "phone-cli", "--url", "https://box.tail123.ts.net:8443", "--set-port", "19731", "--json"],
@@ -1521,7 +1530,7 @@ rl.on("line", (line) => {
   fs.writeFileSync(fakeAcpPath, fakeCode, "utf8");
 
   const events = [];
-  const adapter = createAgyAcpAdapter({
+  const adapter = new AgyAcpAdapter({
     id: "sess_h5",
     cwd: dir,
     config: { dataDir: dir, mediaCacheDir: path.join(dir, "cache"), appHome: dir },
@@ -1700,5 +1709,414 @@ test("L3 & L4 & L6: GET /file allows ..env dotfile, oversized JSON body returns 
     await daemon.shutdown();
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test("CWD normalization expands tilde, resolves relative paths against homedir, and canonicalizes separators on HTTP and WS", async () => {
+  const fakeHome = path.resolve(os.tmpdir(), "fake-home-root");
+  assert.equal(normalizeSessionCwd("~", fakeHome), fakeHome);
+  assert.equal(normalizeSessionCwd("~/projects/demo", fakeHome), path.join(fakeHome, "projects", "demo"));
+  assert.equal(normalizeSessionCwd("~\\projects\\demo", fakeHome), path.join(fakeHome, "projects", "demo"));
+  assert.equal(normalizeSessionCwd("projects/sub/app", fakeHome), path.join(fakeHome, "projects", "sub", "app"));
+  assert.equal(normalizeSessionCwd("  ", fakeHome), undefined);
+
+  const dir = makeTempDir("mobile-cwd-norm-");
+  const seenAdapterCwds = [];
+  const factory = ({ id, cwd, onEvent }) => {
+    seenAdapterCwds.push({ id, cwd });
+    return {
+      id,
+      cwd,
+      onEvent,
+      async start() {
+        onEvent({ type: "session_ready" });
+      },
+      async close() {},
+    };
+  };
+
+  const daemon = await startDaemon({
+    embedded: true,
+    dataDir: dir,
+    port: 0,
+    wsPingIntervalMs: 0,
+    adapterFactory: factory,
+  });
+
+  try {
+    const mobile = createMobileToken({ filePath: daemon.config.mobileTokensFile, label: "cwd-phone" });
+
+    // HTTP POST /sessions with relative path
+    const httpRes = await fetch(`${daemon.state.httpUrl}/sessions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${mobile.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ harness: "pi", cwd: "Workspace/sample-app/nested" }),
+    });
+    assert.equal(httpRes.status, 201);
+    const httpBody = await httpRes.json();
+    const expectedRel = path.resolve(os.homedir(), "Workspace", "sample-app", "nested");
+    assert.equal(httpBody.session.cwd, expectedRel);
+    assert.equal(httpBody.session.origin, "mobile");
+
+    // WS create_session with leading ~/ path
+    const ws = await createWsClient(`${daemon.state.wsUrl}?token=${encodeURIComponent(mobile.token)}`);
+    const wsCreated = await ws.send("create_session", {
+      harness: "pi",
+      cwd: "~/code/service",
+      subscribe: false,
+    });
+    const expectedTilde = path.resolve(os.homedir(), "code", "service");
+    assert.equal(wsCreated.session.cwd, expectedTilde);
+    assert.equal(wsCreated.session.origin, "mobile");
+
+    // WS create_session with bare ~
+    const wsHome = await ws.send("create_session", {
+      harness: "pi",
+      cwd: "~",
+      subscribe: false,
+    });
+    assert.equal(wsHome.session.cwd, path.resolve(os.homedir()));
+
+    // Adapter received canonical absolute paths
+    assert.equal(seenAdapterCwds[0].cwd, expectedRel);
+    assert.equal(seenAdapterCwds[1].cwd, expectedTilde);
+    assert.equal(seenAdapterCwds[2].cwd, path.resolve(os.homedir()));
+
+    await ws.close();
+  } finally {
+    await daemon.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Auto-titling queries backend title, falls back to first user prompt, and broadcasts lobby session_updated", async () => {
+  // Unit checks for prompt title derivation
+  assert.equal(deriveTitleFromPrompt("Fix login redirect loop"), "Fix login redirect loop");
+  assert.equal(
+    deriveTitleFromPrompt('<hc from="t1 worker">Inspect cache invalidation logic</hc>'),
+    "Inspect cache invalidation logic"
+  );
+  assert.equal(
+    deriveTitleFromPrompt("## Refactor websocket reconnect backoff timer for flaky mobile networks"),
+    "Refactor websocket reconnect backoff timer for…"
+  );
+  assert.ok(
+    deriveTitleFromPrompt("## Refactor websocket reconnect backoff timer for flaky mobile networks").length <= 48
+  );
+  assert.equal(deriveTitleFromPrompt("[Attached image: foo.png]\nSummarize the chart"), "Summarize the chart");
+
+  const dir = makeTempDir("mobile-autotitle-");
+  const modeBySession = new Map();
+  const factory = ({ id, options, onEvent }) => {
+    const nativeId = `native_${id}`;
+    return {
+      id,
+      sessionName: options.name || null,
+      onEvent,
+      async start() {
+        onEvent({
+          type: "session_ready",
+          nativeSessionId: nativeId,
+          sessionName: this.sessionName,
+        });
+      },
+      async prompt(text) {
+        onEvent({ type: "turn_started" });
+        onEvent({ type: "user_message", text });
+        onEvent({ type: "message_start", role: "assistant", messageId: "a1" });
+        onEvent({ type: "text_delta", contentIndex: 0, delta: "Done." });
+        onEvent({ type: "message_end", role: "assistant", text: "Done." });
+        onEvent({ type: "turn_completed" });
+        return { ok: true };
+      },
+      async listConversations() {
+        const mode = modeBySession.get(id);
+        if (mode === "backend_title") {
+          return [{ id: nativeId, sessionId: nativeId, title: "Backend Generated Title", hasTitle: true }];
+        }
+        if (mode === "fallback_id_only") {
+          return [{ id: nativeId, sessionId: nativeId, title: nativeId.slice(0, 12), hasTitle: false }];
+        }
+        return [];
+      },
+      async close() {},
+    };
+  };
+
+  const daemon = await startDaemon({
+    embedded: true,
+    dataDir: dir,
+    port: 0,
+    coalesceMs: 5,
+    wsPingIntervalMs: 0,
+    adapterFactories: { pi: factory, agy: factory },
+  });
+
+  try {
+    const lobby = await createWsClient(`${daemon.state.wsUrl}?token=${daemon.state.token}`);
+    await lobby.send("subscribe_lobby");
+
+    // 1. Backend provides title via listConversations after turn 1
+    const s1 = await lobby.send("create_session", { harness: "agy", cwd: dir, subscribe: false });
+    modeBySession.set(s1.session.id, "backend_title");
+    assert.equal(s1.session.sessionName, null);
+
+    await lobby.send("prompt", { sessionId: s1.session.id, text: "Check deployment health" });
+    const ev1 = await lobby.waitForLobbyEvent(
+      (e) =>
+        e.kind === "session_updated" &&
+        e.session.id === s1.session.id &&
+        e.session.sessionName === "Backend Generated Title"
+    );
+    assert.equal(ev1.session.sessionName, "Backend Generated Title");
+
+    // 2. Neither backend emits nor returns a real title -> prompt fallback + lobby broadcast
+    const s2 = await lobby.send("create_session", { harness: "agy", cwd: dir, subscribe: false });
+    modeBySession.set(s2.session.id, "fallback_id_only");
+    await lobby.send("prompt", {
+      sessionId: s2.session.id,
+      text: "Debug intermittent timeout during database migration step",
+    });
+    const ev2 = await lobby.waitForLobbyEvent(
+      (e) =>
+        e.kind === "session_updated" &&
+        e.session.id === s2.session.id &&
+        Boolean(e.session.sessionName)
+    );
+    assert.equal(ev2.session.sessionName, "Debug intermittent timeout during database…");
+
+    // 3. Subsequent async backend session_info_update still upgrades the title and broadcasts lobby update
+    const entry2 = daemon.registry.getSession(s2.session.id);
+    entry2.adapter.onEvent({ type: "state_update", sessionName: "Database Migration Timeout" });
+    const ev2Upgraded = await lobby.waitForLobbyEvent(
+      (e) =>
+        e.kind === "session_updated" &&
+        e.session.id === s2.session.id &&
+        e.session.sessionName === "Database Migration Timeout"
+    );
+    assert.equal(ev2Upgraded.session.sessionName, "Database Migration Timeout");
+
+    // 4. Subagent without explicit title is NOT auto-titled from prompts
+    const s3 = await lobby.send("create_session", {
+      harness: "pi",
+      cwd: dir,
+      isSubagent: true,
+      subscribe: false,
+    });
+    await lobby.send("prompt", { sessionId: s3.session.id, text: "Internal worker task" });
+    await new Promise((r) => setTimeout(r, 80));
+    const snap3 = daemon.registry.getSnapshot(s3.session.id);
+    assert.equal(snap3.session.sessionName, null);
+
+    await lobby.close();
+  } finally {
+    await daemon.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Human-readable spaceName resolution, set_space, and authenticated GET /spaces with CLI fallback", async () => {
+  clearSpacesCache();
+  assert.deepEqual(
+    parseHerdrSpacesOutput(
+      JSON.stringify({
+        spaces: [
+          { id: "sp_1", name: "Backend", active: true, tabs: [] },
+          { id: "sp_2", name: "Frontend", active: false },
+          { id: "sp_1", name: "Duplicate" },
+        ],
+      })
+    ),
+    [
+      { id: "sp_1", name: "Backend", active: true },
+      { id: "sp_2", name: "Frontend", active: false },
+    ]
+  );
+  assert.deepEqual(parseHerdrSpacesOutput("not-json"), []);
+  assert.equal(parseCreateSpaceOutput(JSON.stringify({ space: "sp_new_1", tab: "tb_1" })), "sp_new_1");
+  assert.equal(parseCreateSpaceOutput(JSON.stringify({ id: "sp_new_2" })), "sp_new_2");
+  assert.equal(parseCreateSpaceOutput("not-json"), null);
+
+  const dir = makeTempDir("mobile-spaces-");
+  const mockSpaces = [
+    { id: "sp_alpha", name: "Alpha Work", active: true },
+    { id: "sp_beta", name: "Beta Lab", active: false },
+  ];
+  const createdSpaceCalls = [];
+  let createdSeq = 0;
+  const daemon = await startDaemon({
+    embedded: true,
+    dataDir: dir,
+    port: 0,
+    wsPingIntervalMs: 0,
+    adapterFactory: createFakeAdapterFactory(),
+    listSpaces: async () => mockSpaces.map((s) => ({ ...s })),
+    createSpace: async ({ name, folder, focus }) => {
+      createdSpaceCalls.push({ name, folder, focus });
+      await new Promise((r) => setTimeout(r, 30));
+      const created = { id: `sp_created_${++createdSeq}`, name, active: false };
+      mockSpaces.push(created);
+      return created;
+    },
+  });
+
+  try {
+    const mobile = createMobileToken({ filePath: daemon.config.mobileTokensFile, label: "spaces-phone" });
+
+    // Unauthenticated GET /spaces -> 401
+    const unauth = await fetch(`${daemon.state.httpUrl}/spaces`);
+    assert.equal(unauth.status, 401);
+
+    // Authenticated GET /spaces (mobile token) -> returns spaces list
+    const res = await fetch(`${daemon.state.httpUrl}/spaces`, {
+      headers: { Authorization: `Bearer ${mobile.token}` },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.deepEqual(body.spaces, mockSpaces);
+
+    // Creating a session with space resolves spaceName automatically
+    const lobby = await createWsClient(`${daemon.state.wsUrl}?token=${daemon.state.token}`);
+    await lobby.send("subscribe_lobby");
+
+    const created = await lobby.send("create_session", {
+      harness: "pi",
+      cwd: dir,
+      space: "sp_alpha",
+      paneId: "pane_desktop_1",
+      subscribe: false,
+    });
+    assert.equal(created.session.space, "sp_alpha");
+    assert.equal(created.session.spaceName, "Alpha Work");
+    assert.equal(created.session.paneId, "pane_desktop_1");
+    assert.equal(created.session.origin, "desktop");
+
+    // set_space without explicit spaceName resolves from Herdr spaces & broadcasts lobby update
+    const updated = await lobby.send("set_space", {
+      sessionId: created.session.id,
+      space: "sp_beta",
+    });
+    assert.equal(updated.space, "sp_beta");
+    assert.equal(updated.spaceName, "Beta Lab");
+    const evSpace = await lobby.waitForLobbyEvent(
+      (e) =>
+        e.kind === "session_updated" &&
+        e.session.id === created.session.id &&
+        e.session.spaceName === "Beta Lab"
+    );
+    assert.equal(evSpace.session.space, "sp_beta");
+
+    // Explicit spaceName override works and clearing space clears spaceName
+    const customSpace = await lobby.send("set_space", {
+      sessionId: created.session.id,
+      space: "sp_custom",
+      spaceName: "Custom Display",
+    });
+    assert.equal(customSpace.spaceName, "Custom Display");
+
+    const cleared = await lobby.send("set_space", {
+      sessionId: created.session.id,
+      space: "",
+    });
+    assert.equal(cleared.space, null);
+    assert.equal(cleared.spaceName, null);
+
+    // Creating a session with omitted space ID and a brand-new spaceName creates the space (focus: false)
+    const httpNewSpace = await fetch(`${daemon.state.httpUrl}/sessions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${mobile.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        harness: "pi",
+        cwd: dir,
+        spaceName: "Mobile Feature",
+      }),
+    });
+    assert.equal(httpNewSpace.status, 201);
+    const httpNewBody = await httpNewSpace.json();
+    assert.equal(httpNewBody.session.space, "sp_created_1");
+    assert.equal(httpNewBody.session.spaceName, "Mobile Feature");
+    assert.equal(createdSpaceCalls.length, 1);
+    assert.equal(createdSpaceCalls[0].name, "Mobile Feature");
+    assert.equal(createdSpaceCalls[0].focus, false);
+
+    // Creating another session with the same spaceName (case-insensitive) reuses the existing space
+    const wsReuseSpace = await lobby.send("create_session", {
+      harness: "pi",
+      cwd: dir,
+      spaceName: "mobile feature",
+      subscribe: false,
+    });
+    assert.equal(wsReuseSpace.session.space, "sp_created_1");
+    assert.equal(wsReuseSpace.session.spaceName, "Mobile Feature");
+    assert.equal(createdSpaceCalls.length, 1);
+
+    // set_space with omitted space ID and a new spaceName creates and binds it
+    const setNewSpace = await lobby.send("set_space", {
+      sessionId: created.session.id,
+      spaceName: "Release Prep",
+    });
+    assert.equal(setNewSpace.space, "sp_created_2");
+    assert.equal(setNewSpace.spaceName, "Release Prep");
+    assert.equal(createdSpaceCalls.length, 2);
+
+    // Concurrent create_session calls with the same new spaceName coalesce into a single createSpace call
+    const [parA, parB] = await Promise.all([
+      lobby.send("create_session", { harness: "pi", cwd: dir, spaceName: "Parallel Space", subscribe: false }),
+      lobby.send("create_session", { harness: "pi", cwd: dir, spaceName: "parallel space", subscribe: false }),
+    ]);
+    assert.equal(parA.session.space, "sp_created_3");
+    assert.equal(parB.session.space, "sp_created_3");
+    assert.equal(parA.session.spaceName, "Parallel Space");
+    assert.equal(parB.session.spaceName, "Parallel Space");
+    assert.equal(createdSpaceCalls.length, 3);
+
+    await lobby.close();
+  } finally {
+    await daemon.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Graceful empty list and non-fatal spaceName fallback when herdr-app CLI is unavailable
+  const dir2 = makeTempDir("mobile-spaces-missing-");
+  const daemonMissing = await startDaemon({
+    embedded: true,
+    dataDir: dir2,
+    port: 0,
+    wsPingIntervalMs: 0,
+    herdrAppBinary: "herdr-app-does-not-exist-99999",
+    adapterFactory: createFakeAdapterFactory(),
+  });
+  try {
+    clearSpacesCache();
+    const resMissing = await fetch(`${daemonMissing.state.httpUrl}/spaces`, {
+      headers: { Authorization: `Bearer ${daemonMissing.state.token}` },
+    });
+    assert.equal(resMissing.status, 200);
+    const bodyMissing = await resMissing.json();
+    assert.equal(bodyMissing.ok, true);
+    assert.deepEqual(bodyMissing.spaces, []);
+
+    const sessMissing = await fetch(`${daemonMissing.state.httpUrl}/sessions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${daemonMissing.state.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ harness: "pi", cwd: dir2, spaceName: "Offline Space" }),
+    });
+    assert.equal(sessMissing.status, 201);
+    const sessMissingBody = await sessMissing.json();
+    assert.equal(sessMissingBody.session.space, null);
+    assert.equal(sessMissingBody.session.spaceName, "Offline Space");
+  } finally {
+    await daemonMissing.shutdown();
+    fs.rmSync(dir2, { recursive: true, force: true });
   }
 });

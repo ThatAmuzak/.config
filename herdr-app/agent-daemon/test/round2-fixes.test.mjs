@@ -6,7 +6,7 @@ import path from "node:path";
 import { emitFileEvent } from "../src/file-events.mjs";
 import { expandAttachmentsForPrompt } from "../src/clipboard.mjs";
 import { normalizeHistory } from "../src/adapters/pi-rpc.mjs";
-import { linkifyLocalFileMarkdown } from "../../mods/unified-agent/format.js";
+import { linkifyLocalFileMarkdown } from "../../mods/kelpie/format.js";
 
 test("normalizeHistory preserves toolResult durationMs for pi sessions", () => {
   const messages = [
@@ -92,11 +92,11 @@ test("expandAttachmentsForPrompt encodes images to base64 and appends non-image 
 });
 
 test("linkifyLocalFileMarkdown converts local file links and code spans into herdr-file links", () => {
-  const md = "Wrote `./scratch.py`, mentioned `main.js`, edited [main](file:///C:/Users/risha/main.js), and see https://example.com/a.py";
+  const md = "Wrote `./scratch.py`, mentioned `main.js`, edited [main](file:///C:/Users/alice/main.js), and see https://example.com/a.py";
   const out = linkifyLocalFileMarkdown(md);
   assert.match(out, /\[\.\/scratch\.py\]\(herdr-file:\/\/\.%2Fscratch\.py\)/);
   assert.match(out, /`main\.js`/);
   assert.doesNotMatch(out, /herdr-file:\/\/main\.js/);
-  assert.match(out, /\[main\]\(herdr-file:\/\/C%3A%2FUsers%2Frisha%2Fmain\.js\)/);
+  assert.match(out, /\[main\]\(herdr-file:\/\/C%3A%2FUsers%2Falice%2Fmain\.js\)/);
   assert.match(out, /https:\/\/example\.com\/a\.py/);
 });

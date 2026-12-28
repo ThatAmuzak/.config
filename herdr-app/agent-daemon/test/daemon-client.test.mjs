@@ -43,7 +43,7 @@ registerHooks({
   },
 });
 
-const { DaemonClient } = await import("../../mods/unified-agent/daemon-client.js");
+const { DaemonClient } = await import("../../mods/kelpie/daemon-client.js");
 
 function createMockSocket({ onWrite } = {}) {
   const queue = [];
@@ -491,7 +491,7 @@ test("connect timeout rejects hung WebSocket.connect and closes late socket", as
   await client.close();
 });
 
-test("request timeout rejects hung non-heartbeat request during heartbeat sweep", async () => {
+test("request timeout rejects hung non-heartbeat request via per-request timer", async () => {
   const sock = createMockSocket({
     onWrite(raw, s) {
       const msg = JSON.parse(raw);
@@ -507,15 +507,16 @@ test("request timeout rejects hung non-heartbeat request during heartbeat sweep"
   const client = new DaemonClient({
     heartbeatIntervalMs: 1000,
     heartbeatTimeoutMs: 500,
-    requestTimeoutMs: 1,
+    requestTimeoutMs: 250,
   });
 
   await client.connect(cx);
   await flush();
 
   const slowPromise = client.request("slow_op", {});
-  await new Promise((r) => setTimeout(r, 15));
-  await runTimer(activeTimers(cx, "every")[0], cx);
+  const reqTimer = activeTimers(cx, "after").find((t) => t.ms === 250);
+  assert.ok(reqTimer, "expected per-request timeout timer");
+  await runTimer(reqTimer, cx);
   await assert.rejects(slowPromise, /timed out: slow_op/);
   assert.equal(client.connected, true);
 

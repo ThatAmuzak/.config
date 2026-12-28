@@ -83,21 +83,6 @@ const VERSION_SPECS = Object.freeze({
       10: { totalDataCw: 274, ecPerBlock: 18, blocks: [[2, 68], [2, 69]] },
     },
   },
-  M: {
-    ecFormatBits: 0b00,
-    versions: {
-      1: { totalDataCw: 16, ecPerBlock: 10, blocks: [[1, 16]] },
-      2: { totalDataCw: 28, ecPerBlock: 16, blocks: [[1, 28]] },
-      3: { totalDataCw: 44, ecPerBlock: 26, blocks: [[1, 44]] },
-      4: { totalDataCw: 64, ecPerBlock: 18, blocks: [[2, 32]] },
-      5: { totalDataCw: 86, ecPerBlock: 24, blocks: [[2, 43]] },
-      6: { totalDataCw: 108, ecPerBlock: 16, blocks: [[4, 27]] },
-      7: { totalDataCw: 124, ecPerBlock: 18, blocks: [[4, 31]] },
-      8: { totalDataCw: 154, ecPerBlock: 22, blocks: [[2, 38], [2, 39]] },
-      9: { totalDataCw: 182, ecPerBlock: 22, blocks: [[3, 36], [2, 37]] },
-      10: { totalDataCw: 216, ecPerBlock: 26, blocks: [[4, 43], [1, 44]] },
-    },
-  },
 });
 
 function selectVersion(byteLen, ecLevel) {
@@ -364,33 +349,35 @@ function applyMask(baseModules, isFunction, size, mask) {
 
 function evaluatePenalty(modules, size) {
   let penalty = 0;
+  const p1 = [true, false, true, true, true, false, true, false, false, false, false];
+  const p2 = [false, false, false, false, true, false, true, true, true, false, true];
 
-  // Rule 1: adjacent modules in row/col of same color (5+ -> 3 + (run - 5))
-  for (let r = 0; r < size; r++) {
-    let runColor = modules[r][0];
-    let runLen = 1;
-    for (let c = 1; c < size; c++) {
-      if (modules[r][c] === runColor) {
-        runLen += 1;
-        if (runLen === 5) penalty += 3;
-        else if (runLen > 5) penalty += 1;
-      } else {
-        runColor = modules[r][c];
-        runLen = 1;
+  // Rules 1 & 3 along both rows (transposed=false) and columns (transposed=true)
+  for (const transposed of [false, true]) {
+    const at = (a, b) => (transposed ? modules[b][a] : modules[a][b]);
+    for (let a = 0; a < size; a++) {
+      let runColor = at(a, 0);
+      let runLen = 1;
+      for (let b = 1; b < size; b++) {
+        const v = at(a, b);
+        if (v === runColor) {
+          runLen += 1;
+          if (runLen === 5) penalty += 3;
+          else if (runLen > 5) penalty += 1;
+        } else {
+          runColor = v;
+          runLen = 1;
+        }
       }
-    }
-  }
-  for (let c = 0; c < size; c++) {
-    let runColor = modules[0][c];
-    let runLen = 1;
-    for (let r = 1; r < size; r++) {
-      if (modules[r][c] === runColor) {
-        runLen += 1;
-        if (runLen === 5) penalty += 3;
-        else if (runLen > 5) penalty += 1;
-      } else {
-        runColor = modules[r][c];
-        runLen = 1;
+      for (let b = 0; b <= size - 11; b++) {
+        let m1 = true;
+        let m2 = true;
+        for (let k = 0; k < 11; k++) {
+          const v = at(a, b + k);
+          if (v !== p1[k]) m1 = false;
+          if (v !== p2[k]) m2 = false;
+        }
+        if (m1 || m2) penalty += 40;
       }
     }
   }
@@ -402,34 +389,6 @@ function evaluatePenalty(modules, size) {
       if (modules[r][c + 1] === v && modules[r + 1][c] === v && modules[r + 1][c + 1] === v) {
         penalty += 3;
       }
-    }
-  }
-
-  // Rule 3: finder-like 1:1:3:1:1 with 4 light modules on either side (+40 each)
-  const p1 = [true, false, true, true, true, false, true, false, false, false, false];
-  const p2 = [false, false, false, false, true, false, true, true, true, false, true];
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c <= size - 11; c++) {
-      let m1 = true;
-      let m2 = true;
-      for (let k = 0; k < 11; k++) {
-        const v = modules[r][c + k];
-        if (v !== p1[k]) m1 = false;
-        if (v !== p2[k]) m2 = false;
-      }
-      if (m1 || m2) penalty += 40;
-    }
-  }
-  for (let c = 0; c < size; c++) {
-    for (let r = 0; r <= size - 11; r++) {
-      let m1 = true;
-      let m2 = true;
-      for (let k = 0; k < 11; k++) {
-        const v = modules[r + k][c];
-        if (v !== p1[k]) m1 = false;
-        if (v !== p2[k]) m2 = false;
-      }
-      if (m1 || m2) penalty += 40;
     }
   }
 

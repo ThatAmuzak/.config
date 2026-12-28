@@ -2,9 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAgyAcpAdapter } from "./adapters/agy-acp.mjs";
-import { createPiRpcAdapter } from "./adapters/pi-rpc.mjs";
-import { loadConfig } from "./config.mjs";
+import { AgyAcpAdapter } from "./adapters/agy-acp.mjs";
+import { PiRpcAdapter } from "./adapters/pi-rpc.mjs";
+import { computeDaemonCodeMtime, loadConfig } from "./config.mjs";
 import { SessionRegistry } from "./registry.mjs";
 import { createDaemonServer } from "./server.mjs";
 
@@ -36,16 +36,25 @@ export async function startDaemon(overrides = {}) {
     ...configOverrides
   } = overrides;
   const effectiveEnv = { ...process.env };
-  if (configOverrides.dataDir) effectiveEnv.AGENT_DAEMON_DATA_DIR = configOverrides.dataDir;
-  if (configOverrides.appHome) effectiveEnv.HERDR_APP_HOME = configOverrides.appHome;
+  if (configOverrides.dataDir) {
+    effectiveEnv.AGENT_DAEMON_DATA_DIR = configOverrides.dataDir;
+    if (!configOverrides.mobileTokensFile) delete effectiveEnv.AGENT_DAEMON_MOBILE_TOKENS_FILE;
+    if (!configOverrides.totpFile) delete effectiveEnv.AGENT_DAEMON_TOTP_FILE;
+    if (!configOverrides.mediaCacheDir) delete effectiveEnv.AGENT_DAEMON_MEDIA_CACHE_DIR;
+  }
+  if (configOverrides.appHome) {
+    effectiveEnv.HERDR_APP_HOME = configOverrides.appHome;
+    if (!configOverrides.fileEventsPath) delete effectiveEnv.AGENT_DAEMON_FILE_EVENTS;
+  }
   if (configOverrides.piDir) effectiveEnv.PI_CODING_AGENT_DIR = configOverrides.piDir;
   const config = { ...loadConfig(effectiveEnv), ...configOverrides };
   const token = overrideToken || crypto.randomBytes(24).toString("hex");
   const startedAt = new Date().toISOString();
+  const codeMtime = computeDaemonCodeMtime();
 
   const registry = new SessionRegistry(config);
-  registry.registerAdapter("pi", adapterFactories?.pi || adapterFactory || createPiRpcAdapter);
-  registry.registerAdapter("agy", adapterFactories?.agy || createAgyAcpAdapter);
+  registry.registerAdapter("pi", adapterFactories?.pi || adapterFactory || ((ctx) => new PiRpcAdapter(ctx)));
+  registry.registerAdapter("agy", adapterFactories?.agy || ((ctx) => new AgyAcpAdapter(ctx)));
 
   let shuttingDown = false;
   let daemonServer = null;
@@ -75,6 +84,7 @@ export async function startDaemon(overrides = {}) {
     config,
     registry,
     startedAt,
+    codeMtime,
     token,
     onShutdown: shutdown,
   });
@@ -98,6 +108,7 @@ export async function startDaemon(overrides = {}) {
     httpUrl: `http://${host}:${actualPort}`,
     wsUrl: `ws://${host}:${actualPort}/ws`,
     startedAt,
+    codeMtime,
     version: config.daemonVersion,
     protocolVersion: config.protocolVersion,
     harnesses: registry.listHarnesses(),

@@ -282,7 +282,7 @@ export default class VoiceStt extends View {
       if (this.status !== "done" && this.status !== "error") {
         await new Promise((resolve) => {
           this.finishResolve = resolve;
-          cx.timer.after(2500, () => {
+          cx.timer.after(6000, () => {
             if (this.finishResolve === resolve) {
               this.finishResolve = null;
               resolve();

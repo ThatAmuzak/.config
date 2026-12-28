@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createAgyAcpAdapter, normalizeAcpPath } from "../src/adapters/agy-acp.mjs";
+import { AgyAcpAdapter, normalizeAcpPath } from "../src/adapters/agy-acp.mjs";
 import { startDaemon } from "../src/daemon.mjs";
 import { sanitizeSessionOptions } from "../src/registry.mjs";
 
@@ -581,7 +581,7 @@ function finishPrimaryTurn() {
     coalesceMs: 33,
     adapterFactories: {
       agy: (ctx) =>
-        createAgyAcpAdapter({
+        new AgyAcpAdapter({
           ...ctx,
           internal: { spawnCommand: process.execPath, spawnArgs: [fakeAcpPath] },
         }),
@@ -871,7 +871,7 @@ rl.on("line", (line) => {
 
   // 1. turnEpoch guard + stale sessionName/commands reset + elicitation/permission validation + re-entrant close
   const events = [];
-  const adapter = createAgyAcpAdapter({
+  const adapter = new AgyAcpAdapter({
     id: "reg-1",
     cwd: dir,
     config: { daemonVersion: "0.1.0" },
@@ -952,7 +952,7 @@ rl.on("line", (line) => {
 
     // 2. Child crash while turnAborted === true must preserve error status instead of clearing to idle.
     const crashEvents = [];
-    const crashAdapter = createAgyAcpAdapter({
+    const crashAdapter = new AgyAcpAdapter({
       id: "reg-crash",
       cwd: dir,
       config: { daemonVersion: "0.1.0" },
@@ -1103,7 +1103,7 @@ rl.on("line", (line) => {
   fs.writeFileSync(fakeAcpPath, fixedFakeCode, "utf8");
 
   const events = [];
-  const adapter = createAgyAcpAdapter({
+  const adapter = new AgyAcpAdapter({
     id: "effort-1",
     cwd: dir,
     config: { daemonVersion: "0.1.0" },

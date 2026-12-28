@@ -4,6 +4,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import {
+  fetchDaemonSessions,
+  fetchJsonWithTimeout,
+  isDaemonSessionId,
+  readDaemonState,
+  resolveActiveHerdrSpace,
+  resolveHcTerminalInfo,
+} from "./hc-daemon-lib.mjs";
 
 function usage() {
   console.error(
@@ -58,61 +67,10 @@ function splitCommandLine(line) {
   return tokens;
 }
 
-function isDaemonSessionId(ref) {
-  return typeof ref === "string" && /^sess_[a-zA-Z0-9_-]+$/.test(ref.trim());
-}
-
-function readDaemonState(appHome) {
-  const statePath = path.join(appHome, "data", "agent-daemon", "state.json");
-  try {
-    if (!fs.existsSync(statePath)) return null;
-    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
-    return parsed?.httpUrl && parsed?.token ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 5000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  if (typeof timer.unref === "function") timer.unref();
-  try {
-    const res = await fetch(url, { ...options, signal: controller.signal });
-    const data = await res.json().catch(() => null);
-    return { ok: res.ok, status: res.status, data };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function resolveHcTerminalInfo(ref) {
-  if (!ref || isDaemonSessionId(ref)) return null;
-  const res = spawnSync("hc", ["get", ref, "--json"], {
-    encoding: "utf8",
-    windowsHide: true,
-  });
-  if (res.status !== 0) return null;
-  try {
-    return JSON.parse(res.stdout);
-  } catch {
-    return null;
-  }
-}
-
 async function findParentDaemonSession(daemonState, parentId) {
   if (!daemonState || !isDaemonSessionId(parentId)) return null;
-  try {
-    const res = await fetchJsonWithTimeout(
-      `${daemonState.httpUrl}/sessions`,
-      { headers: { Authorization: `Bearer ${daemonState.token}` } },
-      2000
-    );
-    if (!res.ok || !Array.isArray(res.data?.sessions)) return null;
-    return res.data.sessions.find((s) => s?.id === parentId) || null;
-  } catch {
-    return null;
-  }
+  const sessions = await fetchDaemonSessions(daemonState, 2000);
+  return sessions?.find((s) => s?.id === parentId) || null;
 }
 
 function parseTemplate(tplPath) {
@@ -159,90 +117,63 @@ function parseTemplate(tplPath) {
     }
   }
 
-  return { cmdArgs, templateBody: body, templateHarness, templateProvider, templateModel, templateThinking, templateTools };
+  return {
+    cmdArgs,
+    templateBody: body,
+    templateHarness,
+    templateProvider,
+    templateModel,
+    templateThinking,
+    templateTools,
+  };
 }
 
-const args = process.argv.slice(2);
-let template = null;
-let name = null;
-let cwd = process.cwd();
-let harness = null;
-let model = null;
-let provider = null;
-let thinking = null;
-let parent = process.env.HC_TERMINAL_ID || process.env.AGENT_SESSION_ID || null;
-let space = null;
-let noModelInherit = false;
-let outliveParent = false;
-let legacyHc = false;
-let dryRun = false;
-const positional = [];
-
-for (let i = 0; i < args.length; i++) {
-  const a = args[i];
-  if (a === "--") {
-    positional.push(...args.slice(i + 1));
-    break;
-  }
-  switch (a) {
-    case "--template":
-    case "-t":
-      template = args[++i];
-      break;
-    case "--name":
-    case "-n":
-      name = args[++i];
-      break;
-    case "--cwd":
-      cwd = args[++i];
-      break;
-    case "--harness":
-      harness = args[++i];
-      break;
-    case "--model":
-    case "-m":
-      model = args[++i];
-      break;
-    case "--provider":
-    case "-p":
-      provider = args[++i];
-      break;
-    case "--thinking":
-    case "--effort":
-      thinking = args[++i];
-      break;
-    case "--parent":
-      parent = args[++i];
-      break;
-    case "--space":
-      space = args[++i];
-      break;
-    case "--no-model-inherit":
-      noModelInherit = true;
-      break;
-    case "--outlive-parent":
-      outliveParent = true;
-      break;
-    case "--legacy-hc":
-      legacyHc = true;
-      break;
-    case "--dry-run":
-      dryRun = true;
-      break;
-    case "--help":
-    case "-h":
-      usage();
-      break;
-    default:
-      if (a.startsWith("-")) {
-        console.error(`Unknown option: ${a}`);
-        usage();
-      }
-      positional.push(a);
-  }
+let parsedCli;
+try {
+  parsedCli = parseArgs({
+    args: process.argv.slice(2),
+    allowPositionals: true,
+    options: {
+      template: { type: "string", short: "t" },
+      name: { type: "string", short: "n" },
+      cwd: { type: "string" },
+      harness: { type: "string" },
+      model: { type: "string", short: "m" },
+      provider: { type: "string", short: "p" },
+      thinking: { type: "string" },
+      effort: { type: "string" },
+      parent: { type: "string" },
+      space: { type: "string" },
+      "no-model-inherit": { type: "boolean", default: false },
+      "outlive-parent": { type: "boolean", default: false },
+      "legacy-hc": { type: "boolean", default: false },
+      "dry-run": { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  usage();
 }
 
-const task = positional.join(" ").trim();
+const { values: opts, positionals } = parsedCli;
+if (opts.help) usage();
+
+const template = opts.template ?? null;
+const name = opts.name ?? null;
+const cwd = opts.cwd ?? process.cwd();
+let harness = opts.harness ?? null;
+const model = opts.model ?? null;
+const provider = opts.provider ?? null;
+const thinking = opts.thinking ?? opts.effort ?? null;
+const parent = opts.parent ?? (process.env.HC_TERMINAL_ID || process.env.AGENT_SESSION_ID || null);
+const space = opts.space ?? null;
+const noModelInherit = Boolean(opts["no-model-inherit"]);
+const outliveParent = Boolean(opts["outlive-parent"]);
+const legacyHc = Boolean(opts["legacy-hc"]);
+const dryRun = Boolean(opts["dry-run"]);
+
+const task = positionals.join(" ").trim();
 if (!name || !task) usage();
 
 if (harness !== null) {
@@ -408,6 +339,7 @@ const resolvedSpace =
   space ||
   parentDaemonSession?.space ||
   parentTerminalInfo?.labels?.["herdr.space"] ||
+  resolveActiveHerdrSpace() ||
   null;
 const parentName = parentDaemonSession?.sessionName || parentTerminalInfo?.name || null;
 
@@ -435,9 +367,10 @@ if (resolvedHarness === "pi" && piAppendSystemPrompt) {
   sessionOptions.appendSystemPrompt = piAppendSystemPrompt;
 }
 
+// Keep `task` at byte 0 for agy so leading `/command` or `/skill` triggers natively.
 const firstText =
   resolvedHarness === "agy"
-    ? [templateBody, parentCallbackInstruction, task].filter(Boolean).join("\n\n")
+    ? [task, templateBody, parentCallbackInstruction].filter(Boolean).join("\n\n")
     : task;
 
 if (dryRun) {

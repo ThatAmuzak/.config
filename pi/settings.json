@@ -9,12 +9,10 @@
     "edit",
     "write"
   ],
-  "defaultProvider": "antigravity",
-  "defaultModel": "gemini-helium",
+  "defaultProvider": "opencode-go",
+  "defaultModel": "glm-5.3-flash",
   "packages": [
-    "npm:pi-web-access",
-    "npm:pi-open-tui",
-    "npm:@estebanforge/pi-antigravity-bridge"
+    "npm:pi-web-access"
   ],
   "extensionChangelogVersions": {
     "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.49.0",

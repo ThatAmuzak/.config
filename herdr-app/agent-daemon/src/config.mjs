@@ -1,6 +1,42 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DAEMON_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+export function computeDaemonCodeMtime(rootDir = DAEMON_ROOT_DIR) {
+  let maxMtime = 0;
+  const scan = (target) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(target, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(target, ent.name);
+      if (ent.isDirectory()) {
+        scan(full);
+      } else if (ent.isFile() && ent.name.endsWith(".mjs")) {
+        try {
+          const m = Math.floor(fs.statSync(full).mtimeMs);
+          if (m > maxMtime) maxMtime = m;
+        } catch {
+          // Ignore transient stat error.
+        }
+      }
+    }
+  };
+  scan(path.join(rootDir, "src"));
+  try {
+    const m = Math.floor(fs.statSync(path.join(rootDir, "launcher.mjs")).mtimeMs);
+    if (m > maxMtime) maxMtime = m;
+  } catch {
+    // Ignore missing launcher.
+  }
+  return maxMtime;
+}
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -40,6 +76,26 @@ export function parseAllowedHosts(raw) {
     .filter(Boolean);
 }
 
+export function parseAllowedTailscaleUsers(raw) {
+  const items = Array.isArray(raw)
+    ? raw.map((u) => String(u).trim().toLowerCase()).filter(Boolean)
+    : typeof raw === "string" && raw.trim()
+      ? raw
+          .split(",")
+          .map((u) => u.trim().toLowerCase())
+          .filter(Boolean)
+      : [];
+  return Array.from(new Set(items));
+}
+
+export function resolveDefaultOtaDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim() || path.join(os.homedir(), "AppData", "Local");
+    return path.join(localAppData, "kelpie-mobile", "ota");
+  }
+  return path.join(os.homedir(), ".local", "share", "kelpie-mobile", "ota");
+}
+
 export function loadConfig(env = process.env) {
   const appHome = resolveAppHome(env);
   const piDir = resolvePiDir(env);
@@ -50,10 +106,13 @@ export function loadConfig(env = process.env) {
   const configFile = path.join(dataDir, "config.json");
   const mobileTokensFile =
     env.AGENT_DAEMON_MOBILE_TOKENS_FILE?.trim() || path.join(dataDir, "mobile-tokens.json");
+  const totpFile =
+    env.AGENT_DAEMON_TOTP_FILE?.trim() || path.join(dataDir, "totp.json");
   const fileEventsPath = env.AGENT_DAEMON_FILE_EVENTS?.trim() || path.join(appHome, "data", "file-events.jsonl");
   const piLauncherPath = env.AGENT_DAEMON_PI_LAUNCHER?.trim() || path.join(piDir, "bin", "pi-launcher.js");
   const agyBinary =
     env.AGENT_DAEMON_AGY_BINARY?.trim() || (process.platform === "win32" ? "agy.exe" : "agy");
+  const herdrAppBinary = env.AGENT_DAEMON_HERDR_APP_BINARY?.trim() || "herdr-app";
   const host = env.AGENT_DAEMON_HOST?.trim() || "127.0.0.1";
   if (!isLoopbackHost(host)) {
     throw new Error(`AGENT_DAEMON_HOST must be a loopback address, got: ${host}`);
@@ -74,16 +133,45 @@ export function loadConfig(env = process.env) {
   }
 
   const rawCoalesce = env.AGENT_DAEMON_COALESCE_MS?.trim();
-  const parsedCoalesce = rawCoalesce ? Number.parseInt(rawCoalesce, 10) : 33;
-  const coalesceMs = Number.isInteger(parsedCoalesce) && parsedCoalesce >= 0 ? parsedCoalesce : 33;
+  let coalesceMs = 16;
+  if (rawCoalesce) {
+    const parsedCoalesce = Number.parseInt(rawCoalesce, 10);
+    coalesceMs = Number.isInteger(parsedCoalesce) && parsedCoalesce >= 0 ? parsedCoalesce : 16;
+  } else if (Number.isInteger(fileConfig.coalesceMs) && fileConfig.coalesceMs >= 0) {
+    coalesceMs = fileConfig.coalesceMs;
+  }
 
   const rawWsPing = env.AGENT_DAEMON_WS_PING_MS?.trim();
-  const parsedWsPing = rawWsPing ? Number.parseInt(rawWsPing, 10) : 25000;
-  const wsPingIntervalMs =
-    Number.isInteger(parsedWsPing) && parsedWsPing >= 0 ? parsedWsPing : 25000;
+  let wsPingIntervalMs = 25000;
+  if (rawWsPing) {
+    const parsedWsPing = Number.parseInt(rawWsPing, 10);
+    wsPingIntervalMs = Number.isInteger(parsedWsPing) && parsedWsPing >= 0 ? parsedWsPing : 25000;
+  } else if (Number.isInteger(fileConfig.wsPingIntervalMs) && fileConfig.wsPingIntervalMs >= 0) {
+    wsPingIntervalMs = fileConfig.wsPingIntervalMs;
+  }
 
-  const allowedHosts = parseAllowedHosts(env.AGENT_DAEMON_ALLOWED_HOSTS);
-  const allowTailscale = env.AGENT_DAEMON_ALLOW_TAILSCALE?.trim() !== "0";
+  const allowedHosts =
+    env.AGENT_DAEMON_ALLOWED_HOSTS !== undefined
+      ? parseAllowedHosts(env.AGENT_DAEMON_ALLOWED_HOSTS)
+      : parseAllowedHosts(fileConfig.allowedHosts);
+
+  const allowedTailscaleUsers =
+    env.AGENT_DAEMON_ALLOWED_TAILSCALE_USERS !== undefined
+      ? parseAllowedTailscaleUsers(env.AGENT_DAEMON_ALLOWED_TAILSCALE_USERS)
+      : parseAllowedTailscaleUsers(fileConfig.allowedTailscaleUsers);
+
+  const otaDir =
+    env.AGENT_DAEMON_OTA_DIR?.trim() ||
+    (typeof fileConfig.otaDir === "string" && fileConfig.otaDir.trim()) ||
+    resolveDefaultOtaDir(env);
+
+  const rawAllowTailscale = env.AGENT_DAEMON_ALLOW_TAILSCALE?.trim();
+  let allowTailscale = true;
+  if (rawAllowTailscale) {
+    allowTailscale = rawAllowTailscale !== "0";
+  } else if (typeof fileConfig.allowTailscale === "boolean") {
+    allowTailscale = fileConfig.allowTailscale;
+  }
 
   return {
     appHome,
@@ -94,14 +182,18 @@ export function loadConfig(env = process.env) {
     lockFile,
     configFile,
     mobileTokensFile,
+    totpFile,
+    otaDir,
     fileEventsPath,
     piLauncherPath,
     agyBinary,
+    herdrAppBinary,
     host,
     port,
     coalesceMs,
     wsPingIntervalMs,
     allowedHosts,
+    allowedTailscaleUsers,
     allowTailscale,
     protocolVersion: 1,
     daemonVersion: "0.1.0",

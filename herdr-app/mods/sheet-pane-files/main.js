@@ -2,11 +2,12 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { appHome, exec, home, notify, panes, props, readTextFile, run, setShared, settings, shared, theme, window } from "herdr";
 
+const KELPIE_MOD = "kelpie";
 const SHARED_HOSTS_KEY = "auto-files.hosts";
-const SHARED_UNIFIED_PANES_KEY = "unified-agent.panes";
-const SHARED_FLIPS_KEY = "unified-agent.flips";
-const SHARED_SESSIONS_KEY = "unified-agent.sessions";
-const SHARED_PENDING_CLOSES_KEY = "unified-agent.pendingCloses";
+const SHARED_KELPIE_PANES_KEY = "kelpie.panes";
+const SHARED_FLIPS_KEY = "kelpie.flips";
+const SHARED_SESSIONS_KEY = "kelpie.sessions";
+const SHARED_PENDING_CLOSES_KEY = "kelpie.pendingCloses";
 
 function normSlashes(p) {
   return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
@@ -72,31 +73,31 @@ const TOKYO_NIGHT = {
   red: "#f7768e",
 };
 
-function harnessIconPath(harness) {
-  const h = String(harness || "").toLowerCase();
-  if (h === "pi") return "mods/unified-agent/assets/pi.svg";
-  if (h === "agy") return "mods/unified-agent/assets/agy.svg";
-  return null;
+const KELPIE_ICON_PATH = "mods/kelpie/assets/kelpie.png";
+
+function harnessIconPath(_harness) {
+  return KELPIE_ICON_PATH;
+}
+
+function kelpieHarnessLabel(harness) {
+  const h = String(harness || "").trim().toLowerCase();
+  if (h === "pi") return "Kelpie-Pi";
+  if (h === "agy") return "Kelpie-Agy";
+  return "Kelpie";
 }
 
 function harnessBadgeColors(harness, t, isDark) {
   const h = String(harness || "").toLowerCase();
   const fg =
     h === "pi"
-      ? isDark
-        ? TOKYO_NIGHT.blue
-        : t.ansi4
+      ? isDark ? TOKYO_NIGHT.blue : t.ansi4
       : h === "agy"
-        ? isDark
-          ? TOKYO_NIGHT.mauve
-          : t.ansi5
-        : isDark
-          ? TOKYO_NIGHT.cyan
-          : t.accent;
+        ? isDark ? TOKYO_NIGHT.mauve : t.ansi5
+        : isDark ? TOKYO_NIGHT.cyan : t.accent;
   return { bg: fg + "1f", border: fg + "4a", fg };
 }
 
-function buildGitStatusTokens(unifiedMeta, t, isDark) {
+function buildGitStatusTokens(kelpieMeta, t, isDark) {
   const red = isDark ? TOKYO_NIGHT.red : t.ansi1;
   const green = isDark ? TOKYO_NIGHT.green : t.ansi2;
   const yellow = isDark ? TOKYO_NIGHT.yellow : t.ansi3;
@@ -105,7 +106,7 @@ function buildGitStatusTokens(unifiedMeta, t, isDark) {
   const orange = isDark ? TOKYO_NIGHT.orange : t.ansi3;
   const teal = isDark ? TOKYO_NIGHT.teal : t.done || t.ansi2;
 
-  const gs = unifiedMeta?.gitStatus;
+  const gs = kelpieMeta?.gitStatus;
   if (gs && typeof gs === "object") {
     const tokens = [];
     if (gs.conflicted > 0) tokens.push({ key: "conflicted", text: `=${gs.conflicted}`, color: red, bold: true });
@@ -128,9 +129,9 @@ function buildGitStatusTokens(unifiedMeta, t, isDark) {
     return tokens;
   }
 
-  if (unifiedMeta?.gitDirty) {
-    const n = Number.isInteger(unifiedMeta.gitChangedCount) && unifiedMeta.gitChangedCount > 0
-      ? unifiedMeta.gitChangedCount
+  if (kelpieMeta?.gitDirty) {
+    const n = Number.isInteger(kelpieMeta.gitChangedCount) && kelpieMeta.gitChangedCount > 0
+      ? kelpieMeta.gitChangedCount
       : "";
     return [{ key: "modified", text: `!${n}`, color: yellow, bold: true }];
   }
@@ -211,9 +212,7 @@ export default class SheetPaneFiles extends View {
   async openInEmacs(filePath) {
     if (!filePath) return;
     try {
-      const res = await exec("emacsclientw.exe", ["-q", "-n", "-r", "-a", "", filePath], {
-        timeout: 10000,
-      });
+      const res = await exec("emacsclientw.exe", ["-q", "-n", "-r", "-a", "", filePath], { timeout: 10000 });
       if (res.code !== 0) {
         notify({
           title: "Emacs open failed",
@@ -224,7 +223,6 @@ export default class SheetPaneFiles extends View {
         return;
       }
 
-      // Raise/focus the Emacs GUI frame cleanly.
       void exec(
         "emacsclientw.exe",
         [
@@ -236,7 +234,8 @@ export default class SheetPaneFiles extends View {
         { timeout: 5000 }
       ).catch(() => {});
 
-      if (window()?.platform === "windows") {
+      const plat = String(window()?.platform || "").toLowerCase();
+      if (plat === "windows" || plat === "win32") {
         const psScript = [
           'Add-Type -TypeDefinition \'using System; using System.Runtime.InteropServices; public class HerdrWinFocus { [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h); }\'',
           "$p = Get-Process emacs -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1",
@@ -275,9 +274,7 @@ export default class SheetPaneFiles extends View {
       .cursor_pointer()
       .hover((s) => s.bg(hasProgramBg ? t.accent + "28" : t.accent + "30"))
       .tooltip(`Open in Emacs: ${file.path}`)
-      .on_mouse_down("left", (_e, cx) => {
-        cx.stop_propagation();
-      })
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         cx.stop_propagation();
         void this.openInEmacs(file.path);
@@ -312,15 +309,11 @@ export default class SheetPaneFiles extends View {
       const flips = getFlipsMap();
       flips[rec.terminalId] = { ...rec, transition: "closing", transitionAt: Date.now() };
       setShared(SHARED_FLIPS_KEY, flips);
-      if (rec.sessionId) {
-        await killDaemonSession(rec.sessionId);
-      }
-      if (rec.mode === "agent" && rec.terminalId) {
-        run("terminal.kill", { terminal: rec.terminalId });
-      }
+      if (rec.sessionId) await killDaemonSession(rec.sessionId);
+      if (rec.mode === "agent" && rec.terminalId) run("terminal.kill", { terminal: rec.terminalId });
       deleteSharedEntry(SHARED_FLIPS_KEY, rec.terminalId);
       deleteSharedEntry(SHARED_SESSIONS_KEY, targetPane);
-      deleteSharedEntry(SHARED_UNIFIED_PANES_KEY, targetPane);
+      deleteSharedEntry(SHARED_KELPIE_PANES_KEY, targetPane);
     }
     run("pane.close", targetPane ? { pane: targetPane } : undefined);
   }
@@ -333,8 +326,7 @@ export default class SheetPaneFiles extends View {
     const base = theme();
     const background = p.program_background;
     const t = background ? programInk(base, background) : base;
-    const title =
-      p.title && p.title !== p.terminal && !/^t\d+$/.test(p.title) ? p.title : null;
+    const title = p.title && p.title !== p.terminal && !/^t\d+$/.test(p.title) ? p.title : null;
     const name =
       p.name ||
       ((p.program?.agent || p.program?.shell) && p.program.name) ||
@@ -345,28 +337,27 @@ export default class SheetPaneFiles extends View {
     const st = p.status;
 
     const hosts = shared(SHARED_HOSTS_KEY);
-    const hostInfo =
-      p.terminal && hosts && typeof hosts === "object" ? hosts[p.terminal] : null;
+    const hostInfo = p.terminal && hosts && typeof hosts === "object" ? hosts[p.terminal] : null;
     const hostFiles = Array.isArray(hostInfo?.files) ? hostInfo.files : [];
 
-    const unifiedMap = shared(SHARED_UNIFIED_PANES_KEY);
-    const unifiedMeta =
-      p.mod === "unified-agent" && unifiedMap && typeof unifiedMap === "object"
-        ? unifiedMap[p.pane] || null
+    const kelpieMap = shared(SHARED_KELPIE_PANES_KEY);
+    const kelpieMeta =
+      p.mod === KELPIE_MOD && kelpieMap && typeof kelpieMap === "object"
+        ? kelpieMap[p.pane] || null
         : null;
     const s = settings();
     const isDark = s?.dark !== false;
     const monoFamily = s?.font_family || s?.font || "FiraCode Nerd Font";
-    const effectiveStatus = unifiedMeta?.status || st;
-    const effectiveCwd = unifiedMeta?.cwd || p.cwd;
-    const effectiveBranch = unifiedMeta?.branch || p.branch;
-    const hIcon = unifiedMeta?.harness ? harnessIconPath(unifiedMeta.harness) : null;
-    const badgeColors = unifiedMeta?.harness ? harnessBadgeColors(unifiedMeta.harness, t, isDark) : null;
-    const gitTokens = unifiedMeta && effectiveBranch ? buildGitStatusTokens(unifiedMeta, t, isDark) : [];
-    const workingColor = unifiedMeta && isDark ? TOKYO_NIGHT.cyan : t.working;
-    const blockedColor = unifiedMeta && isDark ? TOKYO_NIGHT.yellow : t.blocked;
-    const doneColor = unifiedMeta && isDark ? TOKYO_NIGHT.green : t.done;
-    const errorColor = unifiedMeta && isDark ? TOKYO_NIGHT.red : t.ansi1;
+    const effectiveStatus = kelpieMeta?.status || st;
+    const effectiveCwd = kelpieMeta?.cwd || p.cwd;
+    const effectiveBranch = kelpieMeta?.branch || p.branch;
+    const hIcon = kelpieMeta ? harnessIconPath(kelpieMeta.harness) : null;
+    const badgeColors = kelpieMeta?.harness ? harnessBadgeColors(kelpieMeta.harness, t, isDark) : null;
+    const gitTokens = kelpieMeta && effectiveBranch ? buildGitStatusTokens(kelpieMeta, t, isDark) : [];
+    const workingColor = kelpieMeta && isDark ? TOKYO_NIGHT.cyan : t.working;
+    const blockedColor = kelpieMeta && isDark ? TOKYO_NIGHT.yellow : t.blocked;
+    const doneColor = kelpieMeta && isDark ? TOKYO_NIGHT.green : t.done;
+    const errorColor = kelpieMeta && isDark ? TOKYO_NIGHT.red : t.ansi1;
 
     return h_flex()
       .id(`pane-head-${pane}`)
@@ -374,10 +365,8 @@ export default class SheetPaneFiles extends View {
       .px(14)
       .gap(8)
       .items_center()
-      .when(!background, (el) =>
-        el.bg(unifiedMeta && isDark ? TOKYO_NIGHT.bgDark : t.background)
-      )
-      .when(Boolean(unifiedMeta && !background), (el) =>
+      .when(!background, (el) => el.bg(kelpieMeta && isDark ? TOKYO_NIGHT.bgDark : t.background))
+      .when(Boolean(kelpieMeta && !background), (el) =>
         el.border_b_1().border_color(isDark ? TOKYO_NIGHT.surfaceBright + "55" : t.border)
       )
       .text_size(12.5)
@@ -385,41 +374,14 @@ export default class SheetPaneFiles extends View {
         this.hovered = hovered;
         cx.notify();
       })
-      .on_click(() => run("pane.focus", { pane }))
-      .when(Boolean(unifiedMeta?.harness && hIcon), (el) =>
-        el.child(
-          div()
-            .flex_none()
-            .size(20)
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(5)
-            .bg(badgeColors.bg)
-            .border_1()
-            .border_color(badgeColors.border)
-            .child(svg(hIcon).size(13).text_color(badgeColors.fg))
-        )
+      .on_click(() => {
+        run("pane.focus", { pane });
+        if (p.mod === KELPIE_MOD) run("kelpie.focus");
+      })
+      .when(Boolean(kelpieMeta && hIcon), (el) =>
+        el.child(image(hIcon).size(18).rounded(4).flex_none())
       )
-      .when(Boolean(unifiedMeta?.harness && !hIcon), (el) =>
-        el.child(
-          div()
-            .flex_none()
-            .px(6)
-            .h(18)
-            .flex()
-            .items_center()
-            .rounded(4)
-            .bg(badgeColors.bg)
-            .border_1()
-            .border_color(badgeColors.border)
-            .text_size(9.5)
-            .font_semibold()
-            .text_color(badgeColors.fg)
-            .child(String(unifiedMeta.harness).toUpperCase())
-        )
-      )
-      .when(!unifiedMeta && Boolean(pic), (el) =>
+      .when(!kelpieMeta && Boolean(pic), (el) =>
         el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.6).child(pic))
       )
       .child(
@@ -429,17 +391,13 @@ export default class SheetPaneFiles extends View {
           .max_w(hostFiles.length > 0 ? 120 : 260)
           .font_medium()
           .text_color(
-            unifiedMeta && isDark
-              ? p.focused
-                ? TOKYO_NIGHT.fg
-                : "#a9b1d6"
-              : p.focused
-                ? t.foreground
-                : t.muted
+            kelpieMeta && isDark
+              ? p.focused ? TOKYO_NIGHT.fg : "#a9b1d6"
+              : p.focused ? t.foreground : t.muted
           )
           .child(
-            unifiedMeta
-              ? unifiedMeta.sessionName || "Unified Agent"
+            kelpieMeta
+              ? kelpieMeta.sessionName || kelpieHarnessLabel(kelpieMeta.harness)
               : hostFiles.length > 0
                 ? p.program?.name || "Neovim"
                 : name
@@ -489,28 +447,11 @@ export default class SheetPaneFiles extends View {
             .gap(6)
             .items_center()
             .overflow_hidden()
-            .child(
-              div()
-                .truncate()
-                .text_color(unifiedMeta && isDark ? "#7a84ab" : t.dim)
-                .child(folder(effectiveCwd))
-            )
+            .child(div().truncate().text_color(kelpieMeta && isDark ? "#7a84ab" : t.dim).child(folder(effectiveCwd)))
             .when(Boolean(effectiveBranch), (el2) =>
               el2
-                .child(
-                  div()
-                    .flex_none()
-                    .text_color(unifiedMeta && isDark ? TOKYO_NIGHT.fgMuted : t.dim)
-                    .child("·")
-                )
-                .child(
-                  div()
-                    .flex_none()
-                    .text_size(11.5)
-                    .font_medium()
-                    .text_color(unifiedMeta && isDark ? TOKYO_NIGHT.mauve : t.dim)
-                    .child(effectiveBranch)
-                )
+                .child(div().flex_none().text_color(kelpieMeta && isDark ? TOKYO_NIGHT.fgMuted : t.dim).child("·"))
+                .child(div().flex_none().text_size(11.5).font_medium().text_color(kelpieMeta && isDark ? TOKYO_NIGHT.mauve : t.dim).child(effectiveBranch))
             )
             .when(gitTokens.length > 0, (el2) =>
               el2.child(
@@ -538,13 +479,7 @@ export default class SheetPaneFiles extends View {
         )
       )
       .when(effectiveStatus === "working", (el) =>
-        el.child(
-          svg("mods/workspace-chrome/spinner.svg")
-            .size(12)
-            .flex_none()
-            .text_color(workingColor)
-            .spin(900)
-        )
+        el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(workingColor).spin(900))
       )
       .when(effectiveStatus === "blocked", (el) =>
         el.child(
@@ -571,12 +506,8 @@ export default class SheetPaneFiles extends View {
             .child("Needs you")
         )
       )
-      .when(effectiveStatus === "done", (el) =>
-        el.child(div().size(7).flex_none().rounded(4).bg(doneColor))
-      )
-      .when(effectiveStatus === "error", (el) =>
-        el.child(div().size(7).flex_none().rounded(4).bg(errorColor))
-      )
+      .when(effectiveStatus === "done", (el) => el.child(div().size(7).flex_none().rounded(4).bg(doneColor)))
+      .when(effectiveStatus === "error", (el) => el.child(div().size(7).flex_none().rounded(4).bg(errorColor)))
       .when(this.hovered, (el) =>
         el
           .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))

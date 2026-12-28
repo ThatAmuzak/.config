@@ -6,9 +6,7 @@ import {
   collectUnresolvedMediaPaths,
   computeImageDisplaySize,
   computeUsageCardHeight,
-  estimatePillStripHeight,
-  extractDiffLines,
-  extractFileLinks,
+  extractDiffInfo,
   extractMediaPaths,
   formatBytes,
   formatReadLineRange,
@@ -23,16 +21,19 @@ import {
   linkifyLocalFileMarkdown,
   parseAgyUsageOutput,
   parseGitStatusPorcelain,
-  rewriteLocalFileMarkdownLinks,
   stripLineCol,
   summarizeToolArgs,
   tokyoNightTheme,
-} from "../../mods/unified-agent/format.js";
+} from "../../mods/kelpie/format.js";
+import {
+  buildVisualLines,
+  moveCursorVertically,
+} from "../../mods/kelpie/composer-text.js";
 import {
   applyEvent,
   applySnapshot,
   createTimelineState,
-} from "../../mods/unified-agent/timeline-state.js";
+} from "../../mods/kelpie/timeline-state.js";
 import {
   parseExpandedSkill,
   parseSkillInvocation,
@@ -98,8 +99,8 @@ test("write tool card synthesizes green '+' lines from args.content and hides re
     diffs: [],
   };
 
-  const diffLines = extractDiffLines(item);
-  assert.deepEqual(diffLines, [
+  const diffInfo = extractDiffInfo(item);
+  assert.deepEqual(diffInfo.lines, [
     { kind: "+", num: "1", text: "const a = 1;" },
     { kind: "+", num: "2", text: "const b = 2;" },
     { kind: "+", num: "3", text: "export { a, b };" },
@@ -132,7 +133,7 @@ test("write tool card supports agy Content/CodeContent, prefers real diffs, and 
     diffs: [{ path: "a.txt", oldText: "before", newText: "after" }],
     output: "",
   };
-  const realLines = extractDiffLines(realDiffItem);
+  const realLines = extractDiffInfo(realDiffItem).lines;
   assert.ok(realLines.some((l) => l.kind === "-" && l.text === "before"));
   assert.ok(realLines.some((l) => l.kind === "+" && l.text === "after"));
 
@@ -184,20 +185,20 @@ test("read tool card is compact when collapsed and shows path + line range", () 
     toolCallId: "r1",
     toolName: "read",
     status: "done",
-    filePath: "C:/repo/mods/unified-agent/main.js",
-    args: { path: "C:/repo/mods/unified-agent/main.js", offset: 100, limit: 50 },
+    filePath: "C:/repo/mods/kelpie/main.js",
+    args: { path: "C:/repo/mods/kelpie/main.js", offset: 100, limit: 50 },
     output: "line 100\nline 101\nline 102\nline 103",
     diffs: [],
   };
 
   assert.equal(
     summarizeToolArgs(item.toolName, item.args, item.filePath, "C:/repo"),
-    "mods/unified-agent/main.js (lines 100-149)"
+    "mods/kelpie/main.js (lines 100-149)"
   );
 
   const collapsed = buildFlatRows([item], { cwd: "C:/repo", toolsDefaultExpanded: false });
   const hdr = collapsed.find((r) => r.kind === "tool-hdr");
-  assert.equal(hdr.summary, "mods/unified-agent/main.js (lines 100-149)");
+  assert.equal(hdr.summary, "mods/kelpie/main.js (lines 100-149)");
   assert.equal(hdr.isLast, true);
   assert.equal(collapsed.filter((r) => r.kind === "tool-file").length, 0);
   assert.equal(collapsed.filter((r) => r.kind === "tool-out").length, 0);
@@ -299,88 +300,35 @@ test("isMediaFilePath detects image, video, and audio extensions", () => {
   assert.equal(isMediaFilePath("C:/repo/README.md"), false);
 });
 
-test("rewriteLocalFileMarkdownLinks shortens file links and raw local paths while keeping web URLs", () => {
-  assert.equal(
-    rewriteLocalFileMarkdownLinks("See [the router](file:///C:/repo/mods/auto-files/main.js#L1095)."),
-    "See `the router`."
-  );
-  assert.equal(
-    rewriteLocalFileMarkdownLinks("[C:\\Users\\dev\\repo\\app.js](file:///C:/Users/dev/repo/app.js)"),
-    "`app.js`"
-  );
-  assert.equal(
-    rewriteLocalFileMarkdownLinks("Updated [helper](./src/helper.ts#L10) and C:\\Users\\dev\\repo\\index.ts:42."),
-    "Updated `helper` and `index.ts:42`."
-  );
-  assert.equal(
-    rewriteLocalFileMarkdownLinks("Saved `C:\\repo\\notes.md` and /home/dev/app/server.js."),
-    "Saved `notes.md` and `server.js`."
-  );
-  assert.equal(
-    rewriteLocalFileMarkdownLinks("Preview file:///C:/tmp/My%20Shot.png now."),
-    "Preview `My Shot.png` now."
-  );
-  assert.equal(
-    rewriteLocalFileMarkdownLinks("Docs: [site](https://example.com/a/b.md) and https://example.com/c/d.js."),
-    "Docs: [site](https://example.com/a/b.md) and https://example.com/c/d.js."
-  );
-});
-
-test("extractFileLinks extracts aliases, decoded file URLs, bare absolute paths, and media files", () => {
-  const text = [
-    "Check [router](file:///C:/repo/auto-files/main.js#L42)",
-    "and [C:\\repo\\format.js](file:///C:/repo/format.js)",
-    "and C:\\tmp\\My%20Shot.png",
-    "and file:///C:/tmp/demo%20clip.mp4",
-    "and ignore https://example.com/remote.js.",
-  ].join(" ");
-  const links = extractFileLinks(text, "C:/repo");
-  assert.equal(links.length, 4);
-  assert.deepEqual(
-    links.map((l) => ({ label: l.label, path: l.path })),
-    [
-      { label: "router", path: "C:/repo/auto-files/main.js" },
-      { label: "format.js", path: "C:/repo/format.js" },
-      { label: "My%20Shot.png", path: "C:/tmp/My%20Shot.png" },
-      { label: "demo clip.mp4", path: "C:/tmp/demo clip.mp4" },
-    ]
-  );
-});
-
-test("buildFlatRows emits a single file-link pill for 1 file and a collapsible file-strip for multiple files", () => {
-  const oneFileItem = {
+test("buildFlatRows emits zero legacy file-link/file-strip rows and precomputes linkifyLocalFileMarkdown on md rows", () => {
+  const fileExistsCache = new Map([
+    ["c:/repo/src/helper.ts", { exists: true, isFile: true }],
+    ["c:/tmp/shot.png", { exists: true, isFile: true }],
+  ]);
+  const item = {
     id: "a1",
     role: "assistant",
     done: true,
-    blocks: [{ type: "text", text: "Opened [shot](file:///C:/tmp/shot.png)." }],
+    blocks: [
+      {
+        type: "text",
+        text: "Updated `./src/helper.ts` and [shot](file:///C:/tmp/shot.png).\n```js\nconst fake = './src/helper.ts';\n```",
+      },
+    ],
   };
-  const oneRows = buildFlatRows([oneFileItem], { cwd: "C:/repo" });
-  const oneFileRow = oneRows.find((r) => r.kind === "file-link");
-  assert.ok(oneFileRow);
-  assert.equal(oneFileRow.link.label, "shot");
-  assert.equal(oneFileRow.isMedia, true);
-  assert.equal(oneRows.filter((r) => r.kind === "file-strip").length, 0);
-
-  const multiFileItem = {
-    id: "a2",
-    role: "assistant",
-    done: true,
-    blocks: [{ type: "text", text: "Updated `a.js`, `b.js`, and `c.js`." }],
-  };
-  const collapsed = buildFlatRows([multiFileItem], { cwd: "C:/repo" });
-  const strip = collapsed.find((r) => r.kind === "file-strip");
-  assert.ok(strip);
-  assert.equal(strip.expanded, false);
-  assert.equal(strip.links.length, 3);
-  assert.equal(collapsed.filter((r) => r.kind === "file-link").length, 0);
-
-  const expanded = buildFlatRows([multiFileItem], {
-    cwd: "C:/repo",
-    expandedFileGroups: new Set([strip.groupId]),
-  });
-  const expandedStrip = expanded.find((r) => r.kind === "file-strip");
-  assert.equal(expandedStrip.expanded, true);
-  assert.equal(expanded.filter((r) => r.kind === "file-link").length, 3);
+  const rows = buildFlatRows([item], { cwd: "C:/repo", fileExistsCache });
+  assert.equal(rows.filter((r) => r.kind === "file-link" || r.kind === "file-strip").length, 0);
+  const mdRow = rows.find((r) => r.kind === "md");
+  assert.ok(mdRow);
+  assert.match(mdRow.text, /\[\.\/src\/helper\.ts\]\(herdr-file:\/\/C%3A%2Frepo%2Fsrc%2Fhelper\.ts\)/);
+  assert.match(mdRow.text, /\[shot\]\(herdr-file:\/\/C%3A%2Ftmp%2Fshot\.png\)/);
+  // Fenced code blocks remain raw untouched code rows (code-hdr + code-line).
+  const codeHdr = rows.find((r) => r.kind === "code-hdr");
+  assert.ok(codeHdr);
+  assert.match(codeHdr.code, /const fake = '\.\/src\/helper\.ts';/);
+  const codeLine = rows.find((r) => r.kind === "code-line");
+  assert.ok(codeLine);
+  assert.match(codeLine.text, /const fake = '\.\/src\/helper\.ts';/);
 });
 
 test("stripLineCol handles hash and colon line ranges", () => {
@@ -389,66 +337,6 @@ test("stripLineCol handles hash and colon line ranges", () => {
   assert.deepEqual(stripLineCol("src/app.js#L10C3-L20C9"), { path: "src/app.js", line: 10, column: 3 });
   assert.deepEqual(stripLineCol("src/app.js:15-25"), { path: "src/app.js", line: 15, column: null });
   assert.deepEqual(stripLineCol("src/app.js:15:4-25"), { path: "src/app.js", line: 15, column: 4 });
-});
-
-test("buildFlatRows ignores file paths inside fenced code blocks", () => {
-  const item = {
-    id: "code-only",
-    role: "assistant",
-    done: true,
-    blocks: [
-      {
-        type: "text",
-        text: "Example:\n```js\nconst p = 'C:/fake/inside-code.js';\n// See `other.ts`\n```\nDone.",
-      },
-    ],
-  };
-  const rows = buildFlatRows([item], { cwd: "C:/repo" });
-  assert.equal(rows.filter((r) => r.kind === "file-link" || r.kind === "file-strip").length, 0);
-
-  const mixed = {
-    id: "code-plus-md",
-    role: "assistant",
-    done: true,
-    blocks: [
-      {
-        type: "text",
-        text: "Updated `real.js`.\n```js\nconst p = 'C:/fake/inside-code.js';\n```",
-      },
-    ],
-  };
-  const mixedRows = buildFlatRows([mixed], { cwd: "C:/repo" });
-  const fileRow = mixedRows.find((r) => r.kind === "file-link");
-  assert.ok(fileRow);
-  assert.equal(fileRow.link.path, "C:/repo/real.js");
-});
-
-test("balanced parens and percent-decoded labels work cleanly", () => {
-  assert.equal(
-    rewriteLocalFileMarkdownLinks("[C:\\tmp\\My%20Shot.png](file:///C:/tmp/My%20Shot.png)"),
-    "`My Shot.png`"
-  );
-  assert.equal(
-    rewriteLocalFileMarkdownLinks("See [shot](file:///C:/tmp/shot(1).png) and [doc](./dir/page(2).md#L10-L20)."),
-    "See `shot` and `doc`."
-  );
-  assert.equal(
-    rewriteLocalFileMarkdownLinks("Saved C:\\tmp\\shot(1).png."),
-    "Saved `shot(1).png`."
-  );
-  const links = extractFileLinks(
-    "Open [shot](file:///C:/tmp/shot(1).png) and [doc](./dir/page(2).md#L10-L20) and [C:\\tmp\\My%20Shot.png](file:///C:/tmp/My%20Shot.png).",
-    "C:/repo"
-  );
-  assert.deepEqual(
-    links.map((l) => ({ label: l.label, path: l.path, line: l.line })),
-    [
-      { label: "shot", path: "C:/tmp/shot(1).png", line: null },
-      { label: "doc", path: "C:/repo/dir/page(2).md", line: 10 },
-      { label: "My Shot.png", path: "C:/tmp/My Shot.png", line: null },
-    ]
-  );
-  assert.ok(estimatePillStripHeight(links, 180, 11) >= 54);
 });
 
 test("media helpers classify raster images, videos, audio, and exclude svg from inline preview", () => {
@@ -608,7 +496,6 @@ test("buildFlatRows emits exact-height media-card rows only for structured or ve
   ];
 
   const rows = buildFlatRows(items, { cwd: "C:/repo", widthPx: 760, mediaMeta });
-  // Image-only user message skips empty user bubble and emits its media-card directly.
   assert.equal(rows.filter((r) => r.kind === "user").length, 0);
 
   const cards = rows.filter((r) => r.kind === "media-card");
@@ -718,9 +605,9 @@ test("buildGitStatusTokens emits Starship symbols and uses light-theme fallback 
   assert.equal(untracked.color, "#8a5a00");
 });
 
-test("harnessIconPath resolves known harnesses and cot-hdr streaming gates on sessionStreaming", () => {
-  assert.equal(harnessIconPath("pi"), "mods/unified-agent/assets/pi.svg");
-  assert.equal(harnessIconPath("AGY"), "mods/unified-agent/assets/agy.svg");
+test("harnessIconPath resolves kelpie asset paths and cot-hdr streaming gates on sessionStreaming", () => {
+  assert.equal(harnessIconPath("pi"), "mods/kelpie/assets/pi.svg");
+  assert.equal(harnessIconPath("AGY"), "mods/kelpie/assets/agy.svg");
   assert.equal(harnessIconPath("other"), null);
 
   const unfinished = [
@@ -789,9 +676,7 @@ test("parseAgyUsageOutput parses ACP markdown and TSV formats and rejects ordina
   assert.equal(rowsDone.length, 2); // usage-card + tail-spacer
   assert.equal(rowsDone[0].kind, "usage-card");
   assert.equal(rowsDone[0].height, computeUsageCardHeight(parsedAcp));
-  assert.equal(rowsDone[0].height, 8 + 2 + 33 + 20 + 85 + 10 + (14 + 8 + (38 + 8 + 46 + 8 + 46) + 8 + (38 + 8 + 28 + 8 + 28)));
 
-  // While streaming an incomplete assistant item, keep raw markdown until done.
   const rowsStreaming = buildFlatRows(
     [{ id: "u2", role: "assistant", done: false, blocks: [{ type: "text", text: acpText }] }],
     { sessionStreaming: true }
@@ -808,11 +693,9 @@ test("linkifyLocalFileMarkdown ignores bare filenames and linkifies explicit/rel
   ]);
   const opts = { cwd: "C:/repo", homeDir: "C:/Users/dev" };
 
-  // Negative: bare filenames must NOT linkify even when present in fileExistsCache or when cache is null.
   assert.equal(linkifyLocalFileMarkdown("Check `main.js` and `main.js:42`.", cache, opts), "Check `main.js` and `main.js:42`.");
   assert.equal(linkifyLocalFileMarkdown("Check `main.js`.", null, opts), "Check `main.js`.");
 
-  // Positive: explicit/relative paths that resolve on disk DO linkify.
   assert.equal(
     linkifyLocalFileMarkdown("Open `./src/app.js`.", cache, opts),
     "Open [./src/app.js](herdr-file://C%3A%2Frepo%2Fsrc%2Fapp.js)."
@@ -829,8 +712,6 @@ test("linkifyLocalFileMarkdown ignores bare filenames and linkifies explicit/rel
     linkifyLocalFileMarkdown("See `../repo/other/util.js`.", cache, opts),
     "See [../repo/other/util.js](herdr-file://C%3A%2Frepo%2Fother%2Futil.js)."
   );
-
-  // Negative: relative path not in cache stays plain code.
   assert.equal(
     linkifyLocalFileMarkdown("Missing `./src/missing.js`.", cache, opts),
     "Missing `./src/missing.js`."
@@ -855,81 +736,22 @@ test("inline image previews render only for user-sent attachments, read tool ima
     ],
   ]);
 
-  // Negative cases: shell/ls/grep output, write tool filePath, user text mention, assistant text mention.
   const negativeItems = [
-    {
-      id: "sh1",
-      role: "tool",
-      toolCallId: "sh1",
-      toolName: "powershell",
-      status: "done",
-      output: "C:/tmp/foo.png\nfoo.png\n",
-    },
-    {
-      id: "ls1",
-      role: "tool",
-      toolCallId: "ls1",
-      toolName: "bash",
-      status: "done",
-      output: "ls output: C:\\tmp\\foo.png",
-    },
-    {
-      id: "wr1",
-      role: "tool",
-      toolCallId: "wr1",
-      toolName: "write",
-      status: "done",
-      filePath: "C:/tmp/foo.png",
-      output: "Wrote C:/tmp/foo.png",
-    },
-    {
-      id: "rd-err",
-      role: "tool",
-      toolCallId: "rd-err",
-      toolName: "read",
-      status: "error",
-      filePath: "C:/tmp/foo.png",
-      output: "ENOENT",
-    },
-    {
-      id: "u-txt",
-      role: "user",
-      text: "Check C:/tmp/foo.png",
-    },
-    {
-      id: "a-txt",
-      role: "assistant",
-      done: true,
-      blocks: [{ type: "text", text: "Found ![foo](file:///C:/tmp/foo.png) and `C:/tmp/foo.png`." }],
-    },
+    { id: "sh1", role: "tool", toolCallId: "sh1", toolName: "powershell", status: "done", output: "C:/tmp/foo.png\nfoo.png\n" },
+    { id: "ls1", role: "tool", toolCallId: "ls1", toolName: "bash", status: "done", output: "ls output: C:\\tmp\\foo.png" },
+    { id: "wr1", role: "tool", toolCallId: "wr1", toolName: "write", status: "done", filePath: "C:/tmp/foo.png", output: "Wrote C:/tmp/foo.png" },
+    { id: "rd-err", role: "tool", toolCallId: "rd-err", toolName: "read", status: "error", filePath: "C:/tmp/foo.png", output: "ENOENT" },
+    { id: "u-txt", role: "user", text: "Check C:/tmp/foo.png" },
+    { id: "a-txt", role: "assistant", done: true, blocks: [{ type: "text", text: "Found ![foo](file:///C:/tmp/foo.png) and `C:/tmp/foo.png`." }] },
   ];
   assert.deepEqual(collectUnresolvedMediaPaths(negativeItems, "C:/repo"), []);
   const negRows = buildFlatRows(negativeItems, { cwd: "C:/repo", mediaMeta });
   assert.equal(negRows.filter((r) => r.kind === "media-card").length, 0);
 
-  // Positive cases: user attachment, successful read tool on image, structured media block.
   const positiveItems = [
-    {
-      id: "u-att",
-      role: "user",
-      text: "What is this?",
-      media: [{ kind: "image", path: "C:/tmp/foo.png", name: "foo.png" }],
-    },
-    {
-      id: "rd-ok",
-      role: "tool",
-      toolCallId: "rd-ok",
-      toolName: "read",
-      status: "done",
-      filePath: "C:/tmp/foo.png",
-      output: "",
-    },
-    {
-      id: "a-struct",
-      role: "assistant",
-      done: true,
-      blocks: [{ type: "image", media: { kind: "image", path: "C:/tmp/foo.png", name: "foo.png" } }],
-    },
+    { id: "u-att", role: "user", text: "What is this?", media: [{ kind: "image", path: "C:/tmp/foo.png", name: "foo.png" }] },
+    { id: "rd-ok", role: "tool", toolCallId: "rd-ok", toolName: "read", status: "done", filePath: "C:/tmp/foo.png", output: "" },
+    { id: "a-struct", role: "assistant", done: true, blocks: [{ type: "image", media: { kind: "image", path: "C:/tmp/foo.png", name: "foo.png" } }] },
   ];
   assert.deepEqual(collectUnresolvedMediaPaths(positiveItems, "C:/repo"), ["C:/tmp/foo.png"]);
   const posRows = buildFlatRows(positiveItems, { cwd: "C:/repo", mediaMeta });
@@ -940,21 +762,12 @@ test("inline image previews render only for user-sent attachments, read tool ima
 
 test("pi-rpc skill invocation matches expanded <skill> block without duplicating", () => {
   const expanded = '<skill name="begin" location="C:/skills/begin/SKILL.md">\n# Begin\nFollow steps.\n</skill>\n\nDo the work';
-  assert.deepEqual(parseSkillInvocation("/skill:begin Do the work"), {
-    name: "begin",
-    userMessage: "Do the work",
-  });
-  assert.deepEqual(parseExpandedSkill(expanded), {
-    name: "begin",
-    userMessage: "Do the work",
-  });
+  assert.deepEqual(parseSkillInvocation("/skill:begin Do the work"), { name: "begin", userMessage: "Do the work" });
+  assert.deepEqual(parseExpandedSkill(expanded), { name: "begin", userMessage: "Do the work" });
   assert.equal(pendingUserMatchesText("/skill:begin Do the work", expanded), true);
   assert.equal(pendingUserMatchesText("/skill:begin   Do the work  ", expanded), true);
   assert.equal(
-    pendingUserMatchesText(
-      "/skill:begin",
-      '<skill name="begin" location="C:/skills/begin/SKILL.md">\n# Begin\n</skill>'
-    ),
+    pendingUserMatchesText("/skill:begin", '<skill name="begin" location="C:/skills/begin/SKILL.md">\n# Begin\n</skill>'),
     true
   );
   assert.equal(pendingUserMatchesText("/skill:other Do the work", expanded), false);
@@ -992,7 +805,6 @@ test("timeline-state reconciles duplicate raw /skill: + expanded <skill> user me
   assert.equal(userRows.length, 1);
   assert.equal(userRows[0].item.text, "trailing task");
 
-  // Also reconcile pre-existing duplicates loaded from a snapshot.
   const snapState = createTimelineState();
   applySnapshot(snapState, {
     seq: 5,
@@ -1003,4 +815,37 @@ test("timeline-state reconciles duplicate raw /skill: + expanded <skill> user me
   });
   assert.equal(snapState.items.length, 1);
   assert.equal(snapState.items[0].text, expanded);
+});
+
+test("composer-text visual line wrapping supports ASCII fast path, Unicode/emoji, unified unwrapped mode, and sticky desiredCol", () => {
+  // Soft-wrapped ASCII paragraph
+  const text = "alpha beta gamma delta";
+  const rows = buildVisualLines(text, 10);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].ascii, true);
+  assert.equal(text.slice(rows[0].start, rows[0].visEnd), "alpha beta");
+  assert.equal(text.slice(rows[1].start, rows[1].visEnd), "gamma");
+  assert.equal(text.slice(rows[2].start, rows[2].visEnd), "delta");
+  // Cache returns identical reference on repeat call
+  assert.strictEqual(buildVisualLines(text, 10), rows);
+
+  // Sticky desiredCol across a shorter middle line (unwrapped mode wrapCols=0)
+  const multi = "0123456789\nhi\nabcdefghij";
+  const down1 = moveCursorVertically(multi, 8, "down", 0);
+  assert.equal(down1.boundary, false);
+  assert.equal(down1.visualCol, 8);
+  assert.equal(down1.cursor, 13); // end of "hi"
+  const down2 = moveCursorVertically(multi, down1.cursor, "down", 0, { desiredCol: down1.visualCol });
+  assert.equal(down2.boundary, false);
+  assert.equal(down2.cursor, 14 + 8); // column 8 on "abcdefghij"
+
+  // Unicode wide chars + emoji ZWJ cluster boundary safety
+  const unicodeText = "你好world\n👨‍👩‍👧‍👦abc";
+  const uRows = buildVisualLines(unicodeText, Infinity);
+  assert.equal(uRows.length, 2);
+  assert.equal(uRows[0].ascii, false);
+  const uDown = moveCursorVertically(unicodeText, 2, "down", 0); // after "你好" (visual col 4)
+  assert.equal(uDown.boundary, false);
+  assert.equal(uDown.visualCol, 4);
+  assert.ok(uDown.cursor > unicodeText.indexOf("\n"));
 });

@@ -5,7 +5,7 @@ description: Trigger subagent orchestration using herdr-core (hc) persistent ter
 
 # herdr-subagents
 
-Spawn and coordinate interactive subagents directly in `herdr-core` (`hc`). Your own address is `$HC_TERMINAL_ID` (legacy PTY terminals) or `$AGENT_SESSION_ID` (when running inside `agent-daemon` / `unified-agent`, where `HC_TERMINAL_ID` is intentionally unset — `hc-spawn` and `hc-msg` already fall back to `AGENT_SESSION_ID`). Children you start end when you end unless started with `--outlive-parent`.
+Spawn and coordinate interactive subagents directly in `herdr-core` (`hc`). Your own address is `$HC_TERMINAL_ID` (legacy PTY terminals) or `$AGENT_SESSION_ID` (when running inside `agent-daemon` / `kelpie`, where `HC_TERMINAL_ID` is intentionally unset — `hc-spawn` and `hc-msg` already fall back to `AGENT_SESSION_ID`). Children you start end when you end unless started with `--outlive-parent`.
 
 ## 1. Check templates and spawn
 

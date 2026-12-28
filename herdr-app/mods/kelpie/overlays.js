@@ -3,12 +3,94 @@ import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import {
   formatContextWindowShort,
   formatRelativeAge,
-  normalizeApprovalMode,
-  normalizeApprovalOptions,
   splitRelPath,
 } from "./pickers.js";
 
 const MAX_VISIBLE_PICKER_ROWS = 8;
+
+function extractElicitationOptions(req) {
+  if (Array.isArray(req?.options) && req.options.length > 0) {
+    return req.options.map((o, i) => {
+      if (typeof o === "string") return { key: String(i + 1), label: o, value: o, kind: "" };
+      return {
+        key: String(i + 1),
+        label: o.label || o.name || o.title || o.value || o.id || `Option ${i + 1}`,
+        value: o.value ?? o.optionId ?? o.id ?? o.label ?? o.name ?? "",
+        optionId: o.optionId || o.id || undefined,
+        kind: o.kind || "",
+      };
+    });
+  }
+  const props = req?.requestedSchema?.properties;
+  if (props && typeof props === "object") {
+    const keys = Object.keys(props);
+    if (keys.length === 1) {
+      const prop = props[keys[0]];
+      if (Array.isArray(prop?.enum) && prop.enum.length > 0) {
+        return prop.enum.map((v, i) => ({
+          key: String(i + 1),
+          label: String(v),
+          value: String(v),
+          fieldName: keys[0],
+          kind: "",
+        }));
+      }
+    }
+  }
+  return [];
+}
+
+export function normalizeApprovalMode(req) {
+  if (!req) return "choice";
+  if (req.method === "input") return "input";
+  if (req.method === "editor") return "editor";
+  if (req.method === "elicitation") {
+    return extractElicitationOptions(req).length > 0 ? "choice" : "input";
+  }
+  return "choice";
+}
+
+export function normalizeApprovalOptions(req) {
+  if (!req) return [];
+  if (req.method === "confirm") {
+    return [
+      { key: "1", label: "Allow", confirmed: true, kind: "allow" },
+      { key: "2", label: "Deny", confirmed: false, kind: "reject" },
+    ];
+  }
+  if (req.method === "request_permission") {
+    const raw = Array.isArray(req.options) ? req.options : [];
+    if (raw.length === 0) {
+      return [
+        { key: "1", label: "Allow", confirmed: true, kind: "allow" },
+        { key: "2", label: "Deny", confirmed: false, kind: "reject" },
+      ];
+    }
+    return raw.map((o, i) => ({
+      key: String(i + 1),
+      label: o.label || o.name || o.optionId || `Option ${i + 1}`,
+      optionId: o.optionId || o.id || "",
+      value: o.optionId || o.id || o.label || "",
+      kind: o.kind || "",
+    }));
+  }
+  if (req.method === "select") {
+    const raw = Array.isArray(req.options) ? req.options : [];
+    return raw.map((o, i) => {
+      if (typeof o === "string") return { key: String(i + 1), label: o, value: o, kind: "" };
+      return {
+        key: String(i + 1),
+        label: o.label || o.name || o.value || `Option ${i + 1}`,
+        value: o.value ?? o.label ?? o.name ?? "",
+        kind: o.kind || "",
+      };
+    });
+  }
+  if (req.method === "elicitation") {
+    return extractElicitationOptions(req);
+  }
+  return [];
+}
 
 function kindBadgeLabel(req) {
   switch (req?.method) {
@@ -42,7 +124,7 @@ function optionTone(kind, selected, t) {
   return { bg: t.surface, border: t.border, fg: t.foreground };
 }
 
-export function renderApprovalCard(req, state, t, opts = {}) {
+export function renderApprovalCard(req, t, opts = {}) {
   if (!req) return null;
   const {
     pendingCount = 1,
@@ -70,7 +152,7 @@ export function renderApprovalCard(req, state, t, opts = {}) {
     .pt(6)
     .child(
       v_flex()
-        .id("ua-approval-card")
+        .id("kelpie-approval-card")
         .w_full()
         .p(10)
         .gap(8)
@@ -130,7 +212,7 @@ export function renderApprovalCard(req, state, t, opts = {}) {
             )
             .child(
               div()
-                .id("ua-approval-esc")
+                .id("kelpie-approval-esc")
                 .tab_stop(false)
                 .flex_none()
                 .px(5)
@@ -178,7 +260,7 @@ export function renderApprovalCard(req, state, t, opts = {}) {
                   const selected = idx === selectedIndex;
                   const tone = optionTone(opt.kind, selected, t);
                   return h_flex()
-                    .id(`ua-approval-opt-${idx}`)
+                    .id(`kelpie-approval-opt-${idx}`)
                     .tab_stop(false)
                     .w_full()
                     .min_h(28)
@@ -259,7 +341,7 @@ export function renderApprovalCard(req, state, t, opts = {}) {
               )
               .child(
                 div()
-                  .id("ua-approval-submit")
+                  .id("kelpie-approval-submit")
                   .tab_stop(false)
                   .flex_none()
                   .h(28)
@@ -280,7 +362,7 @@ export function renderApprovalCard(req, state, t, opts = {}) {
               )
               .child(
                 div()
-                  .id("ua-approval-cancel")
+                  .id("kelpie-approval-cancel")
                   .tab_stop(false)
                   .flex_none()
                   .h(28)
@@ -331,7 +413,7 @@ export function renderApprovalCard(req, state, t, opts = {}) {
                   .gap(6)
                   .child(
                     div()
-                      .id("ua-approval-ed-cancel")
+                      .id("kelpie-approval-ed-cancel")
                       .tab_stop(false)
                       .h(26)
                       .px(9)
@@ -352,7 +434,7 @@ export function renderApprovalCard(req, state, t, opts = {}) {
                   )
                   .child(
                     div()
-                      .id("ua-approval-ed-submit")
+                      .id("kelpie-approval-ed-submit")
                       .tab_stop(false)
                       .h(26)
                       .px(10)
@@ -411,6 +493,27 @@ function pickerMeta(kind) {
         hasSearch: true,
         emptyText: "No past conversations found for this directory",
       };
+    case "search":
+      return {
+        title: "Search conversation (exact)",
+        hint: "type exact text (smart-case) · ↑/↓ move · Enter jump · Esc cancel",
+        hasSearch: true,
+        emptyText: "No exact matches in this conversation",
+      };
+    case "search-inline":
+      return {
+        title: "Search conversation (exact)",
+        hint: "exact match · ↑/↓ move · Enter jump & center · Esc close",
+        hasSearch: false,
+        emptyText: "No exact matches in this conversation",
+      };
+    case "tree":
+      return {
+        title: "Session tree",
+        hint: "type to search · Tab filter mode · ↑/↓ move · Enter switch branch · Esc cancel",
+        hasSearch: true,
+        emptyText: "No matching tree entries",
+      };
     case "command":
       return {
         title: "Commands & skills",
@@ -445,7 +548,7 @@ function pickerMeta(kind) {
 function renderPickerRow(picker, item, absoluteIdx, selected, t, opts) {
   const { monoFamily, fontSize, activeModelRef, onPick } = opts;
   const rowBase = h_flex()
-    .id(`ua-picker-row-${absoluteIdx}`)
+    .id(`kelpie-picker-row-${absoluteIdx}`)
     .tab_stop(false)
     .w_full()
     .min_h(26)
@@ -526,11 +629,7 @@ function renderPickerRow(picker, item, absoluteIdx, selected, t, opts) {
 
   if (picker.kind === "command") {
     const srcColor =
-      item.source === "builtin"
-        ? t.ansi3
-        : item.source === "skill"
-          ? t.ansi6
-          : t.muted;
+      item.source === "builtin" ? t.ansi3 : item.source === "skill" ? t.ansi6 : t.muted;
     return rowBase
       .child(
         div()
@@ -621,9 +720,7 @@ function renderPickerRow(picker, item, absoluteIdx, selected, t, opts) {
           .overflow_hidden()
           .font_family(monoFamily)
           .text_size(Math.max(11, fontSize - 1.5))
-          .when(Boolean(dir), (el) =>
-            el.child(div().flex_none().text_color(t.dim).child(dir))
-          )
+          .when(Boolean(dir), (el) => el.child(div().flex_none().text_color(t.dim).child(dir)))
           .child(
             div()
               .flex_1()
@@ -636,7 +733,171 @@ function renderPickerRow(picker, item, absoluteIdx, selected, t, opts) {
       );
   }
 
-  // resume picker
+  if (picker.kind === "search" || picker.kind === "search-inline") {
+    const roleColor =
+      item.role === "you"
+        ? t.ansi4
+        : item.role === "asst"
+          ? t.ansi2
+          : item.role === "err"
+            ? t.ansi1
+            : item.role === "cot"
+              ? t.purple || t.ansi5
+              : t.ansi6 || t.muted;
+    return rowBase
+      .child(
+        div()
+          .flex_none()
+          .text_size(10.5)
+          .text_color(selected ? t.accent : t.dim)
+          .child(selected ? "▸" : " ")
+      )
+      .child(
+        div()
+          .flex_none()
+          .px(5)
+          .h(16)
+          .flex()
+          .items_center()
+          .rounded(4)
+          .bg(roleColor + "1e")
+          .text_size(9.5)
+          .font_semibold()
+          .text_color(roleColor)
+          .child(item.role || "msg")
+      )
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(0)
+          .overflow_hidden()
+          .font_family(monoFamily)
+          .text_size(Math.max(11, fontSize - 1.5))
+          .when(Boolean(item.before), (el) =>
+            el.child(div().flex_none().text_color(t.muted).child(item.before))
+          )
+          .when(Boolean(item.match), (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .px(2)
+                .rounded(3)
+                .bg(t.accent + "33")
+                .font_semibold()
+                .text_color(t.accent)
+                .child(item.match)
+            )
+          )
+          .when(Boolean(item.after), (el) =>
+            el.child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(item.after))
+          )
+      );
+  }
+
+  if (picker.kind === "tree") {
+    const roleColor =
+      item.role === "user"
+        ? t.ansi4
+        : item.role === "assistant"
+          ? t.ansi2
+          : item.role === "branch_summary"
+            ? t.ansi5 || t.accent
+            : item.role === "compaction"
+              ? t.ansi3
+              : t.muted;
+    const roleLabel =
+      item.role === "user"
+        ? "you"
+        : item.role === "assistant"
+          ? "asst"
+          : item.role === "branch_summary"
+            ? "summary"
+            : item.role === "compaction"
+              ? "compact"
+              : item.role || "entry";
+    const showPrefix = !picker.query && Boolean(item.prefix);
+    return rowBase
+      .child(
+        div()
+          .flex_none()
+          .w(10)
+          .text_size(10.5)
+          .text_color(item.isLeaf ? t.ansi2 : item.isActivePath ? t.accent : t.dim)
+          .child(item.isLeaf ? "●" : selected ? "▸" : item.isActivePath ? "·" : " ")
+      )
+      .when(showPrefix, (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .font_family(monoFamily)
+            .text_size(Math.max(11, fontSize - 1.5))
+            .text_color(item.isActivePath ? t.accent + "bb" : t.dim)
+            .child(item.prefix)
+        )
+      )
+      .child(
+        div()
+          .flex_none()
+          .px(5)
+          .h(16)
+          .flex()
+          .items_center()
+          .rounded(4)
+          .bg(roleColor + "1e")
+          .text_size(9.5)
+          .font_semibold()
+          .text_color(roleColor)
+          .child(roleLabel)
+      )
+      .when(Boolean(item.label), (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .px(5)
+            .h(16)
+            .flex()
+            .items_center()
+            .rounded(4)
+            .bg(t.ansi3 + "22")
+            .border_1()
+            .border_color(t.ansi3 + "55")
+            .text_size(9.5)
+            .font_semibold()
+            .text_color(t.ansi3)
+            .child(item.label)
+        )
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .font_family(monoFamily)
+          .text_size(Math.max(11, fontSize - 1.5))
+          .text_color(selected ? t.accent : item.isActivePath ? t.foreground : t.muted)
+          .child(item.preview || "(empty)")
+      )
+      .when(Boolean(item.isLeaf), (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .px(5)
+            .h(15)
+            .flex()
+            .items_center()
+            .rounded(4)
+            .bg(t.ansi2 + "22")
+            .border_1()
+            .border_color(t.ansi2 + "55")
+            .text_size(9)
+            .font_semibold()
+            .text_color(t.ansi2)
+            .child("HEAD")
+        )
+      );
+  }
+
   const age = formatRelativeAge(item.updatedAt);
   const idTail = String(item.id || item.sessionId || "").slice(0, 8);
   return rowBase
@@ -701,7 +962,7 @@ export function renderInlinePicker(picker, t, opts = {}) {
     .pt(6)
     .child(
       v_flex()
-        .id("ua-inline-picker")
+        .id("kelpie-inline-picker")
         .w_full()
         .p(8)
         .gap(6)
@@ -731,6 +992,29 @@ export function renderInlinePicker(picker, t, opts = {}) {
                 .text_color(t.dim)
                 .child(meta.hint)
             )
+            .when(picker.kind === "tree", (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .px(6)
+                  .h(16)
+                  .flex()
+                  .items_center()
+                  .rounded(4)
+                  .bg(t.accent + "1e")
+                  .border_1()
+                  .border_color(t.accent + "44")
+                  .text_size(9.5)
+                  .font_semibold()
+                  .text_color(t.accent)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    onPickerAction?.("cycle_tree_filter", cx);
+                  })
+                  .child(`filter: ${picker.filterMode || "default"}`)
+              )
+            )
             .when(total > MAX_VISIBLE_PICKER_ROWS, (el) =>
               el.child(
                 div()
@@ -742,7 +1026,7 @@ export function renderInlinePicker(picker, t, opts = {}) {
             )
             .child(
               div()
-                .id("ua-picker-close")
+                .id("kelpie-picker-close")
                 .tab_stop(false)
                 .flex_none()
                 .px(5)
@@ -776,18 +1060,18 @@ export function renderInlinePicker(picker, t, opts = {}) {
               .child(div().flex_none().text_size(12).text_color(t.accent).child(">"))
               .child(
                 div()
-                  .id("ua-picker-input-wrap")
+                  .id("kelpie-picker-input-wrap")
                   .flex_1()
                   .min_w(0)
-                  .key_context("UnifiedAgentPicker")
-                  .when(Boolean(onPickerAction), (el) =>
-                    el
-                      .on_action("ua.picker_up", (_e, cx) => onPickerAction("up", cx))
-                      .on_action("ua.picker_down", (_e, cx) => onPickerAction("down", cx))
-                      .on_action("ua.picker_enter", (_e, cx) => onPickerAction("enter", cx))
-                      .on_action("ua.picker_escape", (_e, cx) => onPickerAction("escape", cx))
-                      .on_action("ua.tab", (_e, cx) => onPickerAction("tab", cx))
-                      .on_action("ua.cycle_effort", (_e, cx) => onPickerAction("cycle_effort", cx))
+                  .key_context("KelpiePicker")
+                  .when(Boolean(onPickerAction), (el2) =>
+                    el2
+                      .on_action("kelpie.picker_up", (_e, cx) => onPickerAction("up", cx))
+                      .on_action("kelpie.picker_down", (_e, cx) => onPickerAction("down", cx))
+                      .on_action("kelpie.picker_enter", (_e, cx) => onPickerAction("enter", cx))
+                      .on_action("kelpie.picker_escape", (_e, cx) => onPickerAction("escape", cx))
+                      .on_action("kelpie.tab", (_e, cx) => onPickerAction("tab", cx))
+                      .on_action("kelpie.cycle_effort", (_e, cx) => onPickerAction("cycle_effort", cx))
                   )
                   .child(
                     Input.new(pickerInput)
@@ -799,34 +1083,13 @@ export function renderInlinePicker(picker, t, opts = {}) {
           )
         )
         .when(picker.loading, (el) =>
-          el.child(
-            div()
-              .px(8)
-              .py(6)
-              .text_size(11.5)
-              .text_color(t.dim)
-              .child("Loading…")
-          )
+          el.child(div().px(8).py(6).text_size(11.5).text_color(t.dim).child("Loading…"))
         )
         .when(!picker.loading && Boolean(picker.error), (el) =>
-          el.child(
-            div()
-              .px(8)
-              .py(6)
-              .text_size(11.5)
-              .text_color(t.ansi1)
-              .child(picker.error)
-          )
+          el.child(div().px(8).py(6).text_size(11.5).text_color(t.ansi1).child(picker.error))
         )
         .when(!picker.loading && !picker.error && total === 0, (el) =>
-          el.child(
-            div()
-              .px(8)
-              .py(6)
-              .text_size(11.5)
-              .text_color(t.dim)
-              .child(meta.emptyText)
-          )
+          el.child(div().px(8).py(6).text_size(11.5).text_color(t.dim).child(meta.emptyText))
         )
         .when(!picker.loading && !picker.error && total > 0, (el) =>
           el.child(

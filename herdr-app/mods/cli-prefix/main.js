@@ -21,34 +21,47 @@ import {
 
 const RESIZE_PX = 40;
 const WHICH_KEY_DELAY_MS = 1000;
+const KELPIE_MOD = "kelpie";
 const SHARED_DISABLED_KEY = "auto-files.disabledSpaces";
-const SHARED_FLIPS_KEY = "unified-agent.flips";
-const SHARED_SESSIONS_KEY = "unified-agent.sessions";
-const SHARED_PANES_KEY = "unified-agent.panes";
-const SHARED_UNIFIED_UI_ENABLED_KEY = "unified-agent.shimEnabled";
+const SHARED_FLIPS_KEY = "kelpie.flips";
+const SHARED_SESSIONS_KEY = "kelpie.sessions";
+const SHARED_PANES_KEY = "kelpie.panes";
+const SHARED_KELPIE_UI_ENABLED_KEY = "kelpie.shimEnabled";
 
-function unifiedUiFlagPath() {
+function normSlashes(p) {
+  return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+function kelpieUiFlagPath() {
+  return `${normSlashes(appHome())}/data/agent-daemon/kelpie-ui-enabled.json`;
+}
+
+function legacyUiFlagPath() {
   return `${normSlashes(appHome())}/data/agent-daemon/unified-ui-enabled.json`;
 }
 
-function parseUnifiedUiEnabled(raw) {
+function parseKelpieUiEnabled(raw) {
   if (!raw) return true;
   try {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed.enabled === "boolean") return parsed.enabled;
   } catch {
-    // Default to enabled when the persisted file is unreadable or malformed.
+    // Default to enabled when unreadable or malformed.
   }
   return true;
 }
 
-function getCachedUnifiedUiEnabled() {
-  const val = shared(SHARED_UNIFIED_UI_ENABLED_KEY);
-  return typeof val === "boolean" ? val : true;
+async function readKelpieUiFlag() {
+  const current = await readTextFile(kelpieUiFlagPath());
+  if (current !== null) return { raw: current, enabled: parseKelpieUiEnabled(current), isLegacy: false };
+  const legacy = await readTextFile(legacyUiFlagPath());
+  if (legacy !== null) return { raw: legacy, enabled: parseKelpieUiEnabled(legacy), isLegacy: true };
+  return { raw: null, enabled: true, isLegacy: false };
 }
 
-function normSlashes(p) {
-  return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+function getCachedKelpieUiEnabled() {
+  const val = shared(SHARED_KELPIE_UI_ENABLED_KEY);
+  return typeof val === "boolean" ? val : true;
 }
 
 function getFlipsMap() {
@@ -95,80 +108,74 @@ async function killDaemonSession(sessionId) {
 }
 
 const MODIFIER_KEYS = new Set([
-  "shift",
-  "control",
-  "ctrl",
-  "alt",
-  "option",
-  "platform",
-  "command",
-  "cmd",
-  "super",
-  "win",
-  "function",
-  "fn",
-  "capslock",
-  "meta",
+  "shift", "control", "ctrl", "alt", "option", "platform",
+  "command", "cmd", "super", "win", "function", "fn", "capslock", "meta",
 ]);
 
 function isAutoFilesEnabled(spaceId) {
   if (!spaceId) return true;
   const disabled = shared(SHARED_DISABLED_KEY);
-  if (!disabled || typeof disabled !== "object") return true;
-  return disabled[spaceId] !== true;
+  return !disabled || typeof disabled !== "object" || disabled[spaceId] !== true;
 }
 
-function buildPrefixGroups(autoFilesOn, unifiedUiOn) {
-  return [
-    {
-      title: "Tabs",
-      items: [
-        ["c", "New tab"],
-        ["T", "Rename tab"],
-        ["n / p", "Next / prev tab"],
-        ["1–9", "Switch tab"],
-        ["X", "Close tab"],
-      ],
-    },
-    {
-      title: "Panes",
-      items: [
-        ["h j k l", "Focus pane"],
-        ["Tab / S-Tab", "Cycle pane"],
-        ["v / -", "Split right / down"],
-        ["P", "Rename pane"],
-        ["z", "Zoom pane"],
-        ["r", "Resize mode"],
-        ["x", "Close pane"],
-      ],
-    },
-    {
-      title: "Spaces",
-      items: [
-        ["w", "Picker"],
-        ["g", "Lazygit"],
-        ["f", `Auto-files (${autoFilesOn ? "on" : "off"})`],
-        ["N", "New space"],
-        ["G", "New worktree"],
-        ["W", "Rename space"],
-        ["D", "Close space"],
-        ["b", "Toggle sidebar"],
-      ],
-    },
-    {
-      title: "Herdr",
-      items: [
-        [".", "Voice dictate"],
-        ["?", "App help"],
-        ["s", "Settings"],
-        ["u", `Unified UI [${unifiedUiOn ? "ON" : "OFF"}]`],
-        ["R", "Restart window"],
-        ["q", "Close window"],
-        ["^Space", "Send prefix"],
-        ["Esc", "Cancel"],
-      ],
-    },
-  ];
+// Declarative prefix command table driving both the which-key UI and key dispatch.
+const PREFIX_BINDINGS = [
+  { group: "Tabs", key: "c", shift: false, display: "c", label: () => "New tab", run: (v) => { v.close(); run("tab.new"); } },
+  { group: "Tabs", key: "t", shift: true, display: "T", label: () => "Rename tab", run: (v) => { v.close(); run("tab.rename"); } },
+  { group: "Tabs", key: "n", shift: false, display: "n / p", label: () => "Next / prev tab", run: (v) => { v.close(); run("tab.next"); } },
+  { group: "Tabs", key: "p", shift: false, display: null, run: (v) => { v.close(); run("tab.prev"); } },
+  { group: "Tabs", key: null, display: "1–9", label: () => "Switch tab" },
+  { group: "Tabs", key: "x", shift: true, display: "X", label: () => "Close tab", run: (v) => { v.close(); run("tab.close"); } },
+
+  { group: "Panes", key: "h", shift: false, aliases: ["left"], display: "h j k l", label: () => "Focus pane", run: (v) => { v.close(); run("pane.go", { direction: "left" }); } },
+  { group: "Panes", key: "j", shift: false, aliases: ["down"], display: null, run: (v) => { v.close(); run("pane.go", { direction: "down" }); } },
+  { group: "Panes", key: "k", shift: false, aliases: ["up"], display: null, run: (v) => { v.close(); run("pane.go", { direction: "up" }); } },
+  { group: "Panes", key: "l", shift: false, aliases: ["right"], display: null, run: (v) => { v.close(); run("pane.go", { direction: "right" }); } },
+  { group: "Panes", key: null, display: "Tab / S-Tab", label: () => "Cycle pane" },
+  { group: "Panes", key: "v", shift: false, display: "v / -", label: () => "Split right / down", run: (v) => { v.close(); run("pane.split", { direction: "right" }); } },
+  { group: "Panes", key: "p", shift: true, display: "P", label: () => "Rename pane", run: (v) => { v.close(); run("pane.rename"); } },
+  { group: "Panes", key: "z", shift: false, display: "z", label: () => "Zoom pane", run: (v) => { v.close(); run("pane.zoom"); } },
+  { group: "Panes", key: "r", shift: false, display: "r", label: () => "Resize mode", run: (v, cx) => { v.mode = "resize"; v.visible = true; cx.notify(); } },
+  { group: "Panes", key: "x", shift: false, display: "x", label: () => "Close pane", run: (v) => { void v.closePaneWithCleanup(); } },
+
+  { group: "Spaces", key: "w", shift: false, display: "w", label: () => "Picker", run: (v) => { v.close(); run("mod.open", { name: "picker" }); } },
+  { group: "Spaces", key: "g", shift: false, display: "g", label: () => "Lazygit", run: (v) => v.openLazygit() },
+  { group: "Spaces", key: "f", shift: false, display: "f", label: (st) => `Auto-files (${st.autoFilesOn ? "on" : "off"})`, run: (v) => v.toggleAutoFiles() },
+  { group: "Spaces", key: "n", shift: true, display: "N", label: () => "New space", run: (v) => { v.close(); run("space.new"); } },
+  { group: "Spaces", key: "g", shift: true, display: "G", label: () => "New worktree", run: (v) => v.openWorktreeDialog() },
+  { group: "Spaces", key: "w", shift: true, display: "W", label: () => "Rename space", run: (v) => { v.close(); run("space.rename"); } },
+  { group: "Spaces", key: "d", shift: true, display: "D", label: () => "Close space", run: (v) => { v.close(); run("space.close"); } },
+  { group: "Spaces", key: "b", shift: false, display: "b", label: () => "Toggle sidebar", run: (v) => v.toggleSidebarPreservingFocus() },
+
+  { group: "Herdr", key: null, display: ".", label: () => "Voice dictate" },
+  { group: "Herdr", key: null, display: "?", label: () => "App help" },
+  { group: "Herdr", key: "s", shift: false, display: "s", label: () => "Settings", run: (v) => { v.close(); run("app.settings"); } },
+  { group: "Herdr", key: "u", shift: false, display: "u", label: (st) => `Kelpie UI [${st.kelpieUiOn ? "ON" : "OFF"}]`, run: (v) => { void v.toggleKelpieUi(); } },
+  { group: "Herdr", key: "r", shift: true, display: "R", label: () => "Restart window", run: (v) => { v.close(); run("app.restart"); } },
+  { group: "Herdr", key: "q", shift: false, display: "q", label: () => "Close window", run: (v) => { v.close(); run("window.close"); } },
+  { group: "Herdr", key: null, display: "^Space", label: () => "Send prefix" },
+  { group: "Herdr", key: null, display: "Esc", label: () => "Cancel" },
+];
+
+const BINDING_BY_KEY = new Map();
+for (const b of PREFIX_BINDINGS) {
+  if (!b.key || !b.run) continue;
+  const shiftFlag = b.shift ? "S:" : ":";
+  BINDING_BY_KEY.set(`${shiftFlag}${b.key}`, b);
+  for (const alias of b.aliases ?? []) {
+    BINDING_BY_KEY.set(`${shiftFlag}${alias}`, b);
+  }
+}
+
+function buildPrefixGroups(autoFilesOn, kelpieUiOn) {
+  const byTitle = new Map();
+  const st = { autoFilesOn, kelpieUiOn };
+  for (const b of PREFIX_BINDINGS) {
+    if (!b.display) continue;
+    if (!byTitle.has(b.group)) byTitle.set(b.group, { title: b.group, items: [] });
+    byTitle.get(b.group).items.push([b.display, b.label(st)]);
+  }
+  return [...byTitle.values()];
 }
 
 const RESIZE_ITEMS = [
@@ -182,6 +189,7 @@ const RESIZE_ITEMS = [
 export default class CliPrefix extends View {
   init(_props, cx) {
     const f = focused();
+    this.overlayId = props()?.overlay ?? null;
     this.mode = "prefix";
     this.visible = false;
     this.closed = false;
@@ -191,18 +199,17 @@ export default class CliPrefix extends View {
     this.sourcePane = f?.pane ?? null;
     this.sourceCwd = f?.cwd ?? null;
     this.flipping = false;
-    this.unifiedUiEnabled = getCachedUnifiedUiEnabled();
+    this.kelpieUiEnabled = getCachedKelpieUiEnabled();
     this.handle = cx.focus_handle();
     this.handle.focus();
 
     if (checking()) return;
     cx.spawn(async (scx) => {
       try {
-        const raw = await readTextFile(unifiedUiFlagPath());
-        const enabled = parseUnifiedUiEnabled(raw);
-        if (enabled !== this.unifiedUiEnabled || shared(SHARED_UNIFIED_UI_ENABLED_KEY) !== enabled) {
-          this.unifiedUiEnabled = enabled;
-          setShared(SHARED_UNIFIED_UI_ENABLED_KEY, enabled);
+        const { enabled } = await readKelpieUiFlag();
+        if (enabled !== this.kelpieUiEnabled || shared(SHARED_KELPIE_UI_ENABLED_KEY) !== enabled) {
+          this.kelpieUiEnabled = enabled;
+          setShared(SHARED_KELPIE_UI_ENABLED_KEY, enabled);
           if (!this.closed) scx.notify();
         }
       } catch {
@@ -228,7 +235,8 @@ export default class CliPrefix extends View {
 
   close() {
     this.closed = true;
-    closeOverlay(props().overlay);
+    const id = this.overlayId ?? props()?.overlay;
+    if (id !== undefined && id !== null) closeOverlay(id);
   }
 
   openVoiceDictate() {
@@ -252,26 +260,53 @@ export default class CliPrefix extends View {
     run("auto-files.lazygit");
   }
 
-  async toggleUnifiedUi() {
+  openWorktreeDialog() {
+    const space = this.sourceSpace ?? focused()?.space ?? null;
+    const folder = this.sourceCwd ?? focused()?.cwd ?? null;
+    this.close();
+    if (space) {
+      openOverlay({
+        mod: "worktree",
+        kind: "dialog",
+        width: 460,
+        height: 280,
+        props: { space, folder, action: "new" },
+      });
+    }
+  }
+
+  toggleSidebarPreservingFocus() {
+    const targetPane = this.sourcePane ?? focused()?.pane ?? null;
+    const targetObj = targetPane ? panes().find((p) => p.pane === targetPane) : null;
+    this.close();
+    run("layout.toggle", { id: "sidebar" });
+    if (targetPane) run("pane.focus", { pane: targetPane });
+    if (targetObj?.mod === KELPIE_MOD) run("kelpie.focus");
+  }
+
+  async toggleKelpieUi() {
     if (this.flipping) return;
     this.flipping = true;
     this.visible = false;
-    const flagPath = unifiedUiFlagPath();
+    const flagPath = kelpieUiFlagPath();
     try {
-      const currentRaw = await readTextFile(flagPath);
-      const currentEnabled = currentRaw === null ? this.unifiedUiEnabled : parseUnifiedUiEnabled(currentRaw);
+      const { raw: currentRaw, enabled: currentEnabled, isLegacy } = await readKelpieUiFlag();
       const nextEnabled = !currentEnabled;
-      await writeTextFile(flagPath, `${JSON.stringify({ enabled: nextEnabled }, null, 2)}\n`, currentRaw);
-      this.unifiedUiEnabled = nextEnabled;
-      setShared(SHARED_UNIFIED_UI_ENABLED_KEY, nextEnabled);
+      await writeTextFile(
+        flagPath,
+        `${JSON.stringify({ enabled: nextEnabled }, null, 2)}\n`,
+        isLegacy ? null : currentRaw
+      );
+      this.kelpieUiEnabled = nextEnabled;
+      setShared(SHARED_KELPIE_UI_ENABLED_KEY, nextEnabled);
       notify({
-        title: nextEnabled ? "Unified UI enabled" : "Unified UI disabled",
+        title: nextEnabled ? "Kelpie UI enabled" : "Kelpie UI disabled",
         level: "info",
         timeout: 1800,
       });
     } catch (err) {
       notify({
-        title: "Failed to toggle Unified UI",
+        title: "Failed to toggle Kelpie UI",
         body: String(err?.message ?? err),
         level: "error",
         timeout: 3000,
@@ -302,12 +337,8 @@ export default class CliPrefix extends View {
       flips[rec.terminalId] = { ...rec, transition: "closing", transitionAt: Date.now() };
       setShared(SHARED_FLIPS_KEY, flips);
 
-      if (rec.sessionId) {
-        await killDaemonSession(rec.sessionId);
-      }
-      if (rec.mode === "agent" && rec.terminalId) {
-        run("terminal.kill", { terminal: rec.terminalId });
-      }
+      if (rec.sessionId) await killDaemonSession(rec.sessionId);
+      if (rec.mode === "agent" && rec.terminalId) run("terminal.kill", { terminal: rec.terminalId });
       deleteSharedEntry(SHARED_FLIPS_KEY, rec.terminalId);
       deleteSharedEntry(SHARED_SESSIONS_KEY, paneId);
       deleteSharedEntry(SHARED_PANES_KEY, paneId);
@@ -324,36 +355,20 @@ export default class CliPrefix extends View {
     const list = panes().filter((p) => p.tab === tabId);
     if (list.length < 2) return;
     const idx = list.findIndex((p) => p.focused);
-    const base = idx === -1 ? 0 : idx;
-    const next = list[(base + delta + list.length) % list.length];
+    const next = list[((idx === -1 ? 0 : idx) + delta + list.length) % list.length];
     run("pane.focus", { pane: next.pane });
+    if (next.mod === KELPIE_MOD) run("kelpie.focus");
   }
 
   handleResizeKey(e) {
     const k = (e.key ?? "").toLowerCase();
     if (MODIFIER_KEYS.has(k)) return false;
-
-    const dirs = {
-      h: "left",
-      left: "left",
-      j: "down",
-      down: "down",
-      k: "up",
-      up: "up",
-      l: "right",
-      right: "right",
-    };
+    const dirs = { h: "left", left: "left", j: "down", down: "down", k: "up", up: "up", l: "right", right: "right" };
     const dir = dirs[k];
     if (dir && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.platform) {
       run("pane.resize", { direction: dir, px: RESIZE_PX });
       return true;
     }
-
-    if (k === "escape" || k === "enter" || k === "q" || k === "r") {
-      this.close();
-      return true;
-    }
-
     this.close();
     return true;
   }
@@ -367,13 +382,10 @@ export default class CliPrefix extends View {
       this.close();
       return true;
     }
-
-    // Fallback in case the mod binding doesn't intercept Ctrl+Space first.
     if (k === "space" && m.control && !m.alt && !m.platform) {
       this.sendPrefix();
       return true;
     }
-
     if (m.control || m.alt || m.platform) {
       this.close();
       return true;
@@ -382,7 +394,6 @@ export default class CliPrefix extends View {
     const shift = Boolean(m.shift);
     const ch = e.key_char ?? "";
 
-    // Special/shifted punctuation
     if ((k === "." && !shift) || ch === ".") {
       this.openVoiceDictate();
       return true;
@@ -397,151 +408,24 @@ export default class CliPrefix extends View {
       run("pane.split", { direction: "down" });
       return true;
     }
-
     if (k === "tab") {
       this.close();
       this.cyclePane(shift ? -1 : 1);
       return true;
     }
-
     if (/^[1-9]$/.test(k) && !shift) {
       this.close();
       run("tab.select", { index: Number(k) });
       return true;
     }
 
-    if (shift) {
-      switch (k) {
-        case "r":
-          this.close();
-          run("app.restart");
-          return true;
-        case "n":
-          this.close();
-          run("space.new");
-          return true;
-        case "g": {
-          const space = this.sourceSpace ?? focused()?.space ?? null;
-          const folder = this.sourceCwd ?? focused()?.cwd ?? null;
-          this.close();
-          if (space) {
-            openOverlay({
-              mod: "worktree",
-              kind: "dialog",
-              width: 460,
-              height: 280,
-              props: { space, folder, action: "new" },
-            });
-          }
-          return true;
-        }
-        case "w":
-          this.close();
-          run("space.rename");
-          return true;
-        case "d":
-          this.close();
-          run("space.close");
-          return true;
-        case "t":
-          this.close();
-          run("tab.rename");
-          return true;
-        case "x":
-          this.close();
-          run("tab.close");
-          return true;
-        case "p":
-          this.close();
-          run("pane.rename");
-          return true;
-        default:
-          this.close();
-          return true;
-      }
+    const binding = BINDING_BY_KEY.get(`${shift ? "S:" : ":"}${k}`);
+    if (binding) {
+      binding.run(this, cx);
+      return true;
     }
-
-    switch (k) {
-      case "s":
-        this.close();
-        run("app.settings");
-        return true;
-      case "u":
-        void this.toggleUnifiedUi();
-        return true;
-      case "q":
-        this.close();
-        run("window.close");
-        return true;
-      case "w":
-        this.close();
-        run("mod.open", { name: "picker" });
-        return true;
-      case "g":
-        this.openLazygit();
-        return true;
-      case "f":
-        this.toggleAutoFiles();
-        return true;
-      case "c":
-        this.close();
-        run("tab.new");
-        return true;
-      case "p":
-        this.close();
-        run("tab.prev");
-        return true;
-      case "n":
-        this.close();
-        run("tab.next");
-        return true;
-      case "h":
-      case "left":
-        this.close();
-        run("pane.go", { direction: "left" });
-        return true;
-      case "j":
-      case "down":
-        this.close();
-        run("pane.go", { direction: "down" });
-        return true;
-      case "k":
-      case "up":
-        this.close();
-        run("pane.go", { direction: "up" });
-        return true;
-      case "l":
-      case "right":
-        this.close();
-        run("pane.go", { direction: "right" });
-        return true;
-      case "v":
-        this.close();
-        run("pane.split", { direction: "right" });
-        return true;
-      case "x":
-        void this.closePaneWithCleanup();
-        return true;
-      case "z":
-        this.close();
-        run("pane.zoom");
-        return true;
-      case "r":
-        this.mode = "resize";
-        this.visible = true;
-        cx.notify();
-        return true;
-      case "b": {
-        const targetPane = focused()?.pane;
-        this.close();
-        run("layout.toggle", { id: "sidebar" });
-        if (targetPane) run("pane.focus", { pane: targetPane });
-        return true;
-      }
-      default:
-        this.close();
-        return true;
-    }
+    this.close();
+    return true;
   }
 
   row(key, label, keyW = 90) {
@@ -570,15 +454,8 @@ export default class CliPrefix extends View {
     }
 
     const f = focused();
-    const activeSpace =
-      this.sourceSpace ??
-      f?.space ??
-      spaces().find((s) => s.active)?.id ??
-      null;
-    const prefixGroups = buildPrefixGroups(
-      isAutoFilesEnabled(activeSpace),
-      this.unifiedUiEnabled,
-    );
+    const activeSpace = this.sourceSpace ?? f?.space ?? spaces().find((s) => s.active)?.id ?? null;
+    const prefixGroups = buildPrefixGroups(isAutoFilesEnabled(activeSpace), this.kelpieUiEnabled);
 
     const header = h_flex()
       .items_center()
@@ -586,25 +463,11 @@ export default class CliPrefix extends View {
       .pb(8)
       .border_b_1()
       .border_color(t.border)
-      .child(
-        div()
-          .font_semibold()
-          .text_color(t.foreground)
-          .child(isResize ? "Resize mode" : "Ctrl+Space · waiting for a key"),
-      )
-      .child(
-        div()
-          .text_size(11)
-          .text_color(t.dim)
-          .child(isResize ? "h/j/k/l or arrows · Esc done" : "Esc cancel · ^Space send"),
-      );
+      .child(div().font_semibold().text_color(t.foreground).child(isResize ? "Resize mode" : "Ctrl+Space · waiting for a key"))
+      .child(div().text_size(11).text_color(t.dim).child(isResize ? "h/j/k/l or arrows · Esc done" : "Esc cancel · ^Space send"));
 
     const body = isResize
-      ? v_flex()
-          .flex_1()
-          .gap(6)
-          .pt(6)
-          .children(RESIZE_ITEMS.map(([key, label]) => this.row(key, label, 136)))
+      ? v_flex().flex_1().gap(6).pt(6).children(RESIZE_ITEMS.map(([key, label]) => this.row(key, label, 136)))
       : h_flex()
           .flex_1()
           .min_h(0)
@@ -620,9 +483,9 @@ export default class CliPrefix extends View {
                   v_flex()
                     .gap(4)
                     .child(div().text_size(11).text_color(t.dim).child(g.title))
-                    .children(g.items.map(([k, l]) => this.row(k, l, 82))),
-                ),
-              ),
+                    .children(g.items.map(([k, l]) => this.row(k, l, 82)))
+                )
+              )
           )
           .child(
             v_flex()
@@ -633,9 +496,9 @@ export default class CliPrefix extends View {
                   v_flex()
                     .gap(4)
                     .child(div().text_size(11).text_color(t.dim).child(g.title))
-                    .children(g.items.map(([k, l]) => this.row(k, l, 62))),
-                ),
-              ),
+                    .children(g.items.map(([k, l]) => this.row(k, l, 62)))
+                )
+              )
           );
 
     const footer = div()
@@ -647,7 +510,7 @@ export default class CliPrefix extends View {
       .child(
         isResize
           ? "Each press moves the border by 40 px."
-          : "No herdr-app equivalent: e (edit scrollback), o (notification target).",
+          : "No herdr-app equivalent: e (edit scrollback), o (notification target)."
       );
 
     return v_flex()
