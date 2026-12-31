@@ -38,6 +38,14 @@ export function computeDaemonCodeMtime(rootDir = DAEMON_ROOT_DIR) {
   return maxMtime;
 }
 
+export function computeHostCodeMtime(rootDir = DAEMON_ROOT_DIR) {
+  try {
+    return Math.floor(fs.statSync(path.join(rootDir, "src", "daemon.mjs")).mtimeMs);
+  } catch {
+    return 0;
+  }
+}
+
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 export function isLoopbackHost(host) {
@@ -96,6 +104,81 @@ export function resolveDefaultOtaDir(env = process.env, platform = process.platf
   return path.join(os.homedir(), ".local", "share", "kelpie-mobile", "ota");
 }
 
+export function resolveOpencodeBinary(
+  configured,
+  env = process.env,
+  platform = process.platform
+) {
+  const isFile = (p) => {
+    try {
+      return fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const findSiblingExe = (cmdPath) => {
+    const candidate = path.join(
+      path.dirname(cmdPath),
+      "node_modules",
+      "@opencode",
+      "cli",
+      "bin",
+      "opencode.exe"
+    );
+    return isFile(candidate) ? candidate : null;
+  };
+  const getPathDirs = () => {
+    const rawPath = env.PATH ?? env.Path ?? "";
+    if (typeof rawPath !== "string" || !rawPath) return [];
+    const sep = platform === "win32" ? ";" : ":";
+    return rawPath
+      .split(sep)
+      .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+      .filter(Boolean);
+  };
+
+  const trimmed = typeof configured === "string" ? configured.trim() : "";
+  if (trimmed) {
+    if (platform === "win32" && /\.(?:cmd|bat)$/i.test(trimmed)) {
+      if (path.isAbsolute(trimmed)) {
+        const sibling = findSiblingExe(trimmed);
+        if (sibling) return sibling;
+      } else {
+        for (const dir of getPathDirs()) {
+          const full = path.join(dir, trimmed);
+          if (isFile(full)) {
+            const sibling = findSiblingExe(full);
+            if (sibling) return sibling;
+            return full;
+          }
+        }
+      }
+    }
+    return trimmed;
+  }
+
+  if (platform !== "win32") {
+    return "opencode";
+  }
+
+  const dirs = getPathDirs();
+  for (const dir of dirs) {
+    const exePath = path.join(dir, "opencode.exe");
+    if (isFile(exePath)) return exePath;
+  }
+  let firstCmd = null;
+  for (const dir of dirs) {
+    const cmdPath = path.join(dir, "opencode.cmd");
+    if (isFile(cmdPath)) {
+      const sibling = findSiblingExe(cmdPath);
+      if (sibling) return sibling;
+      if (!firstCmd) firstCmd = cmdPath;
+    }
+  }
+  if (firstCmd) return firstCmd;
+  return "opencode.exe";
+}
+
 export function loadConfig(env = process.env) {
   const appHome = resolveAppHome(env);
   const piDir = resolvePiDir(env);
@@ -119,6 +202,11 @@ export function loadConfig(env = process.env) {
   }
 
   const fileConfig = readDataDirConfig(dataDir);
+  const configuredOpencodeBinary =
+    env.AGENT_DAEMON_OPENCODE_BINARY?.trim() ||
+    (typeof fileConfig.opencodeBinary === "string" && fileConfig.opencodeBinary.trim()) ||
+    "";
+  const opencodeBinary = resolveOpencodeBinary(configuredOpencodeBinary, env, process.platform);
   const rawPort = env.AGENT_DAEMON_PORT?.trim();
   let port = 0;
   if (rawPort) {
@@ -187,6 +275,7 @@ export function loadConfig(env = process.env) {
     fileEventsPath,
     piLauncherPath,
     agyBinary,
+    opencodeBinary,
     herdrAppBinary,
     host,
     port,

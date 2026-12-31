@@ -10,6 +10,7 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { PiRpcAdapter, normalizeHistory } from "../src/adapters/pi-rpc.mjs";
+import { expandAttachmentsForPrompt } from "../src/clipboard.mjs";
 import { DeltaCoalescer } from "../src/coalescer.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { startDaemon } from "../src/daemon.mjs";
@@ -171,10 +172,20 @@ function waitCloseFrameCode(socket, initial = Buffer.alloc(0)) {
     const scan = () => {
       while (buf.length >= 2) {
         const opcode = buf[0] & 0x0f;
-        const len = buf[1] & 0x7f;
-        if (buf.length < 2 + len) return;
-        const payload = buf.subarray(2, 2 + len);
-        buf = buf.subarray(2 + len);
+        let len = buf[1] & 0x7f;
+        let headerLen = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          headerLen = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          headerLen = 10;
+        }
+        if (buf.length < headerLen + len) return;
+        const payload = buf.subarray(headerLen, headerLen + len);
+        buf = buf.subarray(headerLen + len);
         if (opcode === 0x8) {
           clearTimeout(timer);
           socket.destroy();
@@ -1517,7 +1528,7 @@ rl.on("line", (line) => {
 const TINY_PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
-test("persistBase64Media caches content-hashed images, probes dimensions, prunes cache, and skips svg", () => {
+test("persistBase64Media caches content-hashed images including svg, probes dimensions, and prunes cache", () => {
   const root = makeTempDir("herdr-media-test-");
   const cacheDir = path.join(root, "data", "agent-daemon", "media-cache");
   try {
@@ -1548,15 +1559,48 @@ test("persistBase64Media caches content-hashed images, probes dimensions, prunes
     });
     assert.equal(second.path, first.path);
 
-    // SVG is excluded from inline raster preview cache.
+    // SVG is persisted, cached, and dimension-probed.
+    const svgContent =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120px" height="60.4" viewBox="0 0 240 120"><rect width="120" height="60"/></svg>';
     const svgRes = persistBase64Media({
-      data: Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'></svg>").toString("base64"),
+      data: Buffer.from(svgContent).toString("base64"),
       mimeType: "image/svg+xml",
       name: "icon.svg",
       cacheDir,
       appHome: root,
     });
-    assert.equal(svgRes, null);
+    assert.ok(svgRes);
+    assert.equal(svgRes.kind, "image");
+    assert.equal(svgRes.mimeType, "image/svg+xml");
+    assert.equal(svgRes.name, "icon.svg");
+    assert.equal(svgRes.width, 120);
+    assert.equal(svgRes.height, 60);
+    assert.ok(svgRes.previewPath.startsWith("data/agent-daemon/media-cache/"));
+    assert.ok(svgRes.previewPath.endsWith(".svg"));
+    assert.ok(svgRes.mediaUrl.startsWith("/media/") && svgRes.mediaUrl.endsWith(".svg"));
+    assert.equal(fs.existsSync(svgRes.path), true);
+
+    // SVG dimension probing covers viewBox fallback, % values ignored, and single-dimension aspect ratio.
+    assert.deepEqual(
+      probeImageDimensions(Buffer.from('<svg width="100%" height="100%" viewBox="0 0 640 480"></svg>')),
+      { width: 640, height: 480 }
+    );
+    assert.deepEqual(
+      probeImageDimensions(Buffer.from('<svg width="200" viewBox="0, 0, 100, 50"></svg>')),
+      { width: 200, height: 100 }
+    );
+    assert.deepEqual(
+      probeImageDimensions(Buffer.from('<svg height="90px" viewBox="0 0 200 100"></svg>')),
+      { width: 180, height: 90 }
+    );
+    assert.deepEqual(
+      probeImageDimensions(Buffer.from('<svg stroke-width="4" viewBox="0 0 32.2 16.8"></svg>')),
+      { width: 32, height: 17 }
+    );
+    assert.deepEqual(
+      probeImageDimensions(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>')),
+      { width: null, height: null }
+    );
 
     // GIF dimension probe check (GIF89a 32x16).
     const gifBuf = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 32, 0, 16, 0, 0, 0, 0]);
@@ -1578,7 +1622,7 @@ test("persistBase64Media caches content-hashed images, probes dimensions, prunes
   }
 });
 
-test("resolveLocalMediaFile caches external images and skips copying video/audio files", () => {
+test("resolveLocalMediaFile caches external images (including svg), skips copying video/audio, and expandAttachmentsForPrompt skips base64 inlining for svg", () => {
   const appHome = makeTempDir("herdr-media-home-");
   const extDir = makeTempDir("herdr-media-ext-");
   const cacheDir = path.join(appHome, "data", "agent-daemon", "media-cache");
@@ -1590,7 +1634,7 @@ test("resolveLocalMediaFile caches external images and skips copying video/audio
     fs.writeFileSync(imgPath, Buffer.from(TINY_PNG_B64, "base64"));
     fs.writeFileSync(vidPath, Buffer.alloc(256, 7));
     fs.writeFileSync(audPath, Buffer.alloc(128, 3));
-    fs.writeFileSync(svgPath, "<svg></svg>");
+    fs.writeFileSync(svgPath, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"></svg>');
 
     const img = resolveLocalMediaFile({ filePath: imgPath, cacheDir, appHome });
     assert.equal(img.kind, "image");
@@ -1608,7 +1652,26 @@ test("resolveLocalMediaFile caches external images and skips copying video/audio
     assert.equal(aud.sizeBytes, 128);
     assert.equal(aud.previewPath, null);
 
-    assert.equal(resolveLocalMediaFile({ filePath: svgPath, cacheDir, appHome }), null);
+    const svg = resolveLocalMediaFile({ filePath: svgPath, cacheDir, appHome });
+    assert.ok(svg);
+    assert.equal(svg.kind, "image");
+    assert.equal(svg.mimeType, "image/svg+xml");
+    assert.equal(svg.width, 320);
+    assert.equal(svg.height, 180);
+    assert.ok(svg.previewPath && svg.previewPath.startsWith("data/agent-daemon/media-cache/"));
+    assert.ok(svg.previewPath.endsWith(".svg"));
+    assert.ok(svg.mediaUrl && svg.mediaUrl.startsWith("/media/"));
+
+    // expandAttachmentsForPrompt inlines PNG as base64 vision image but leaves SVG as [Attached image: <path>].
+    const expanded = expandAttachmentsForPrompt("Inspect both", [], [
+      { path: imgPath, kind: "image", mimeType: "image/png" },
+      { path: svgPath, kind: "image", mimeType: "image/svg+xml" },
+    ]);
+    assert.equal(expanded.images.length, 1);
+    assert.equal(expanded.images[0].mimeType, "image/png");
+    assert.ok(expanded.text.includes(`[Attached image: ${svgPath}]`));
+    assert.equal(expanded.text.includes(imgPath), false);
+
     assert.equal(
       resolveLocalMediaFile({ filePath: path.join(extDir, "missing.png"), cacheDir, appHome }),
       null

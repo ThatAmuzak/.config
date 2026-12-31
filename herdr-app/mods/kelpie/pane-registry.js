@@ -304,6 +304,17 @@ export class PaneRegistry {
     }
   }
 
+  markFlipTransition(termId, transition) {
+    if (!termId) return;
+    const cur = shared(SHARED_FLIPS_KEY);
+    if (!cur || typeof cur !== "object" || !(termId in cur)) return;
+    const prev = cur[termId];
+    if (!prev || typeof prev !== "object") return;
+    if (prev.transition === transition) return;
+    const next = { ...cur, [termId]: { ...prev, transition, updatedAt: Date.now() } };
+    setShared(SHARED_FLIPS_KEY, next);
+  }
+
   clearFlipRecord(termId) {
     if (!termId) return;
     const cur = shared(SHARED_FLIPS_KEY);
@@ -528,6 +539,10 @@ export class PaneRegistry {
         delete next[oldPaneKey];
         setShared(SHARED_PANES_KEY, next);
       }
+    }
+
+    if (v.exiting && flipRec?.transition === "exit" && termId && !heldByReplacement) {
+      this.clearFlipRecord(termId);
     }
   }
 }

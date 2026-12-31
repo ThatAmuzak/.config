@@ -184,6 +184,10 @@ export function handleMediaRequest(req, res, { method, pathname, rawPathOnly, co
     "Accept-Ranges": "bytes",
     "X-Content-Type-Options": "nosniff",
   };
+  if (resolved.mimeType === "image/svg+xml") {
+    baseHeaders["Content-Security-Policy"] =
+      "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+  }
 
   if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
     res.writeHead(304, baseHeaders);

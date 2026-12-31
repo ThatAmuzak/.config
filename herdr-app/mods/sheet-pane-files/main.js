@@ -83,6 +83,7 @@ function kelpieHarnessLabel(harness) {
   const h = String(harness || "").trim().toLowerCase();
   if (h === "pi") return "Kelpie-Pi";
   if (h === "agy") return "Kelpie-Agy";
+  if (h === "opencode") return "Kelpie-OpenCode";
   return "Kelpie";
 }
 
@@ -93,7 +94,9 @@ function harnessBadgeColors(harness, t, isDark) {
       ? isDark ? TOKYO_NIGHT.blue : t.ansi4
       : h === "agy"
         ? isDark ? TOKYO_NIGHT.mauve : t.ansi5
-        : isDark ? TOKYO_NIGHT.cyan : t.accent;
+        : h === "opencode"
+          ? isDark ? TOKYO_NIGHT.teal : t.ansi2
+          : isDark ? TOKYO_NIGHT.cyan : t.accent;
   return { bg: fg + "1f", border: fg + "4a", fg };
 }
 

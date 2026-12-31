@@ -36,6 +36,16 @@ import { PaneRegistry } from "./pane-registry.js";
 import { PickerController } from "./picker-controller.js";
 import { layoutHasPaneHeader } from "./protocol.js";
 import { createRowRenderContext, renderTimelineRow } from "./rows.js";
+import {
+  applyRowSizeChange,
+  applyScrollSync,
+  clearScrollMeasurements,
+  computeVisibleWindowBounds,
+  createScrollWindowState,
+  ensurePrefixHeights,
+  findRowIndexAtY,
+  getRowHeight,
+} from "./scroll-window.js";
 import { SessionController } from "./session-controller.js";
 import { createTimelineState } from "./timeline-state.js";
 
@@ -57,6 +67,7 @@ export default class KelpieView extends View {
     this._onRowClick = (key, clickCx) => this.handleRowClick(key, clickCx);
     this._onLinkClick = (url, clickCx) => this.session.handleMarkdownLinkClick(url, clickCx);
     this._onSelectionChange = (sel, selCx) => this.handleSelectionChange(sel, selCx);
+    this._onRowSizeChange = (key, size, szCx) => this.handleRowSizeChange(key, size, szCx);
     this.widthPx = 800;
     this.autoFollow = true;
     this.connState = "connecting";
@@ -132,9 +143,13 @@ export default class KelpieView extends View {
     this.wasTabActive = false;
     this.composerWindowWidthPx = 0;
     this.composerFontSize = 13;
-    this.visibleRowLimit = 120;
-    this.windowStep = 80;
-    this.windowEnd = null;
+    this.scrollWin = createScrollWindowState();
+    this.scrollSyncTimer = null;
+    this.scrollBottomTimer = null;
+    this.sizeChangeNotifyQueued = false;
+    this.pointerInScrollbar = false;
+    this.pointerInContent = false;
+    this.lastScrollDragCheckAt = 0;
     this.highlightedRowKey = null;
     this.highlightTimer = null;
     this.lastRenderedSentinelIndex = 0;
@@ -171,8 +186,12 @@ export default class KelpieView extends View {
         cx.notify();
       },
       onDisconnect: (info) => {
+        const isReloading = info?.phase === "reloading";
         this.timeline.meta.streaming = false;
-        if (this.timeline.meta.status === "working" || this.timeline.meta.status === "starting") {
+        if (
+          !isReloading &&
+          (this.timeline.meta.status === "working" || this.timeline.meta.status === "starting")
+        ) {
           this.timeline.meta.status = "disconnected";
         }
         this.connState = "disconnected";
@@ -181,14 +200,16 @@ export default class KelpieView extends View {
         this.connAttempt = info?.attempt || 0;
         this.connNextRetryMs = info?.nextRetryMs ?? null;
         this.connReconnecting = true;
-        this.rebuildRows();
+        if (!isReloading) {
+          this.rebuildRows();
+        }
         this.registry.publishPaneMeta();
         cx.notify();
       },
       onReconnectScheduled: (info) => {
         this.connAttempt = info?.attempt || 0;
         this.connNextRetryMs = info?.nextRetryMs ?? null;
-        this.connPhase = "reconnecting";
+        this.connPhase = info?.phase === "reloading" ? "reloading" : "reconnecting";
         this.connReconnecting = true;
         cx.notify();
       },
@@ -342,6 +363,22 @@ export default class KelpieView extends View {
       }
       this.highlightTimer = null;
     }
+    if (this.scrollSyncTimer) {
+      try {
+        this.scrollSyncTimer.cancel?.();
+      } catch {
+        // Ignore completed timer.
+      }
+      this.scrollSyncTimer = null;
+    }
+    if (this.scrollBottomTimer) {
+      try {
+        this.scrollBottomTimer.cancel?.();
+      } catch {
+        // Ignore completed timer.
+      }
+      this.scrollBottomTimer = null;
+    }
     if (this.client) await this.client.close();
     this.pickers.cancelFileQueryTimer();
     this.composer.clearCtrlCHint();
@@ -457,6 +494,7 @@ export default class KelpieView extends View {
       this.rowMap.set(r.key, r);
       this.rowIndexMap.set(r.key, i);
     }
+    this.scrollWin.prefixDirty = true;
   }
 
   isViewportClearlyAboveBottom(threshold = 12) {
@@ -476,23 +514,13 @@ export default class KelpieView extends View {
   }
 
   rowTopOffset(index) {
-    let y = 0;
-    for (let i = 0; i < index && i < this.rows.length; i++) y += this.rows[i]?.height || 0;
-    return y;
+    const arr = ensurePrefixHeights(this.scrollWin, this.rows);
+    const clamped = Math.max(0, Math.min(this.rows.length, index));
+    return arr[clamped];
   }
 
   visibleWindowBounds() {
-    const total = this.rows.length;
-    const limit = this.visibleRowLimit || 120;
-    if (total <= limit) {
-      return { start: 0, end: total, hiddenBefore: 0, hiddenAfter: 0 };
-    }
-    const end =
-      this.windowEnd === null
-        ? total
-        : Math.max(limit, Math.min(total, this.windowEnd));
-    const start = Math.max(0, end - limit);
-    return { start, end, hiddenBefore: start, hiddenAfter: total - end };
+    return computeVisibleWindowBounds(this.scrollWin, this.rows, this.autoFollow);
   }
 
   visibleRowsSlice() {
@@ -501,26 +529,91 @@ export default class KelpieView extends View {
     return this.rows.slice(start, end);
   }
 
-  captureScrollAnchor(preferredKey = null) {
-    if (this.rows.length === 0) return null;
-    const { start: offsetBase, end: offsetEnd, hiddenAfter } = this.visibleWindowBounds();
-    if (hiddenAfter === 0 && this.isViewportAtBottom()) return { followBottom: true, candidates: [] };
+  reconcileAutoFollow(cx) {
+    const atBottom = this.scrollWin.winEnd === null && this.isViewportAtBottom(16);
+    if (atBottom && !this.autoFollow) {
+      this.autoFollow = true;
+      cx?.notify?.();
+    } else if (!atBottom && this.isViewportClearlyAboveBottom(16) && this.autoFollow) {
+      this.autoFollow = false;
+      cx?.notify?.();
+    }
+  }
+
+  syncWindowToScroll(cx, scrollDir = null) {
+    if (this.closed || this.rows.length <= this.scrollWin.windowBaseSize) return false;
     const offset = this.scrollHandle?.offset?.();
     const vp = this.scrollHandle?.viewport_size?.();
-    if (!offset || !vp || vp.height <= 0) return { followBottom: this.autoFollow && hiddenAfter === 0, candidates: [] };
+    const content = this.scrollHandle?.content_size?.();
+    const res = applyScrollSync(
+      this.scrollWin,
+      this.rows,
+      { offset, viewport: vp, content },
+      { pointerInContent: this.pointerInContent, scrollDir, autoFollow: this.autoFollow }
+    );
+    if (!res.changed) return false;
+    if (typeof res.autoFollow === "boolean") this.autoFollow = res.autoFollow;
+    cx?.notify?.();
+    return true;
+  }
 
-    const scrollY = Math.max(0, offset.y || 0);
-    let topIdx = offsetBase;
-    let y = 0;
-    for (let i = offsetBase; i < offsetEnd; i++) {
-      const h = this.rows[i]?.height || 0;
-      if (y + h > scrollY + 2) {
-        topIdx = i;
-        break;
+  schedulePostWheelSync(cx) {
+    if (this.scrollSyncTimer) {
+      try {
+        this.scrollSyncTimer.cancel?.();
+      } catch {
+        // Ignore completed timer.
       }
-      y += h;
-      topIdx = i;
+      this.scrollSyncTimer = null;
     }
+    if (!cx?.timer?.after) return;
+    this.scrollSyncTimer = cx.timer.after(120, (tCx) => {
+      this.scrollSyncTimer = null;
+      if (this.closed) return;
+      const shifted = this.syncWindowToScroll(tCx);
+      if (!shifted) this.reconcileAutoFollow(tCx);
+    });
+  }
+
+  handleRowSizeChange(rowKey, size, cx) {
+    if (this.closed || !size || size.height <= 0) return;
+    const zoom = settings()?.zoom || 1;
+    const measuredH = size.height / zoom;
+    const offset = this.scrollHandle?.offset?.();
+    const res = applyRowSizeChange(
+      this.scrollWin,
+      this.rows,
+      this.rowIndexMap,
+      rowKey,
+      measuredH,
+      offset ? offset.y : NaN,
+      this.autoFollow
+    );
+    if (!res.measured) return;
+    if (res.tailFollow) {
+      this.scrollToBottom(cx);
+      return;
+    }
+    if (res.driftChanged && !this.sizeChangeNotifyQueued && cx?.timer?.after) {
+      this.sizeChangeNotifyQueued = true;
+      cx.timer.after(0, (tCx) => {
+        this.sizeChangeNotifyQueued = false;
+        if (!this.closed) tCx.notify();
+      });
+    }
+  }
+
+  captureScrollAnchor(preferredKey = null) {
+    if (this.rows.length === 0) return null;
+    const { end: offsetEnd } = this.visibleWindowBounds();
+    const atEnd = offsetEnd >= this.rows.length;
+    if (atEnd && this.isViewportAtBottom()) return { followBottom: true, candidates: [] };
+    const offset = this.scrollHandle?.offset?.();
+    const vp = this.scrollHandle?.viewport_size?.();
+    if (!offset || !vp || vp.height <= 0) return { followBottom: this.autoFollow && atEnd, candidates: [] };
+
+    const scrollY = Math.max(0, (offset.y || 0) - this.scrollWin.topSpacerDrift);
+    const topIdx = findRowIndexAtY(this.scrollWin, this.rows, scrollY);
 
     const candidates = [];
     const pushUnique = (k) => {
@@ -552,50 +645,71 @@ export default class KelpieView extends View {
 
   restoreScrollAnchor(anchor, cx = null) {
     if (!anchor || this.rows.length === 0) return;
+    this.scrollWin.topSpacerDrift = 0;
     if (anchor.followBottom) {
-      this.windowEnd = null;
+      this.scrollWin.winEnd = null;
       this.autoFollow = true;
       this.scrollToBottom(cx);
       return;
     }
-    const { start: offsetBase, end: offsetEnd, hiddenBefore } = this.visibleWindowBounds();
-    const hasMoreBanner = hiddenBefore > 0 ? 1 : 0;
+    const total = this.rows.length;
+    const base = this.scrollWin.windowBaseSize;
     for (const key of anchor.candidates || []) {
       const idx = this.rowIndexMap.get(key);
-      if (idx !== undefined && idx >= offsetBase && idx < offsetEnd) {
-        const target = idx - offsetBase + hasMoreBanner;
-        this.scrollHandle.scroll_to_item(target);
-        cx?.timer?.after?.(0, () => {
-          if (!this.closed) {
-            try {
-              this.scrollHandle.scroll_to_item(target);
-            } catch {
-              // Ignore transient scroll errors.
-            }
-          }
-        });
-        return;
+      if (idx === undefined) continue;
+      let bounds = this.visibleWindowBounds();
+      if (idx < bounds.start || idx >= bounds.end) {
+        const maxStart = Math.max(0, total - base);
+        const nextStart = Math.max(0, Math.min(maxStart, idx - Math.floor(base * 0.4)));
+        const nextEnd = Math.min(total, nextStart + base);
+        this.scrollWin.winStart = nextStart;
+        this.scrollWin.winEnd = nextEnd >= total ? null : nextEnd;
+        bounds = this.visibleWindowBounds();
       }
+      // Uniform child index: [0]=topSpacer, [1..W]=rows, [W+1]=bottomSpacer
+      const target = idx - bounds.start + 1;
+      this.scrollHandle.scroll_to_item(target);
+      cx?.timer?.after?.(0, () => {
+        if (!this.closed) {
+          try {
+            const curBounds = this.visibleWindowBounds();
+            if (idx >= curBounds.start && idx < curBounds.end) {
+              this.scrollHandle.scroll_to_item(idx - curBounds.start + 1);
+            }
+          } catch {
+            // Ignore transient scroll errors.
+          }
+        }
+      });
+      return;
     }
   }
 
   scrollToBottom(cx = null) {
     try {
-      this.windowEnd = null;
-      const { start, end, hiddenBefore, hiddenAfter } = this.visibleWindowBounds();
-      const computedCount = (end - start) + (hiddenBefore > 0 ? 1 : 0) + (hiddenAfter > 0 ? 1 : 0) + 1;
-      const childCount = this.lastRenderedChildCount > 0 ? this.lastRenderedChildCount : computedCount;
-      this.scrollHandle?.scroll_to_item?.(Math.max(0, childCount - 1));
+      const total = this.rows.length;
+      this.scrollWin.winEnd = null;
+      this.scrollWin.winStart = Math.max(0, total - this.scrollWin.windowBaseSize);
+      this.scrollWin.topSpacerDrift = 0;
+      const { start, end } = this.visibleWindowBounds();
+      const bottomChild = (end - start) + 1;
+      this.scrollHandle?.scroll_to_item?.(bottomChild);
       if (cx?.timer?.after) {
-        cx.timer.after(24, () => {
+        if (this.scrollBottomTimer) {
+          try {
+            this.scrollBottomTimer.cancel?.();
+          } catch {
+            // Ignore completed timer.
+          }
+          this.scrollBottomTimer = null;
+        }
+        this.scrollBottomTimer = cx.timer.after(24, () => {
+          this.scrollBottomTimer = null;
           if (this.closed || !this.autoFollow) return;
           const bounds = this.visibleWindowBounds();
-          const retryCount =
-            this.lastRenderedChildCount > 0
-              ? this.lastRenderedChildCount
-              : (bounds.end - bounds.start) + (bounds.hiddenBefore > 0 ? 1 : 0) + (bounds.hiddenAfter > 0 ? 1 : 0) + 1;
+          const retryBottom = (bounds.end - bounds.start) + 1;
           try {
-            this.scrollHandle?.scroll_to_item?.(Math.max(0, retryCount - 1));
+            this.scrollHandle?.scroll_to_item?.(retryBottom);
           } catch {
             // Ignore transient scroll errors.
           }
@@ -609,8 +723,12 @@ export default class KelpieView extends View {
   scrollToTop(cx = null) {
     try {
       this.autoFollow = false;
-      if (this.rows.length > this.visibleRowLimit) {
-        this.windowEnd = this.visibleRowLimit;
+      this.scrollWin.winStart = 0;
+      this.scrollWin.topSpacerDrift = 0;
+      if (this.rows.length > this.scrollWin.windowBaseSize) {
+        this.scrollWin.winEnd = this.scrollWin.windowBaseSize;
+      } else {
+        this.scrollWin.winEnd = null;
       }
       this.scrollHandle?.scroll_to_item?.(0);
       if (cx?.timer?.after) {
@@ -652,14 +770,18 @@ export default class KelpieView extends View {
     const total = this.rows.length;
     if (total === 0 || !Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= total) return;
     this.autoFollow = false;
+    this.scrollWin.topSpacerDrift = 0;
 
-    const limit = this.visibleRowLimit || 120;
-    if (total > limit) {
-      const half = Math.floor(limit / 2);
-      const end = Math.min(total, Math.max(limit, rowIndex + half));
-      this.windowEnd = end >= total ? null : end;
+    const base = this.scrollWin.windowBaseSize;
+    if (total > base) {
+      const half = Math.floor(base / 2);
+      const nextStart = Math.max(0, Math.min(total - base, rowIndex - half));
+      const nextEnd = Math.min(total, nextStart + base);
+      this.scrollWin.winStart = nextStart;
+      this.scrollWin.winEnd = nextEnd >= total ? null : nextEnd;
     } else {
-      this.windowEnd = null;
+      this.scrollWin.winStart = 0;
+      this.scrollWin.winEnd = null;
     }
 
     const row = this.rows[rowIndex];
@@ -668,35 +790,35 @@ export default class KelpieView extends View {
 
     const applyCenterScroll = () => {
       if (this.closed) return;
-      const { start, end, hiddenBefore, hiddenAfter } = this.visibleWindowBounds();
+      const { start, end } = this.visibleWindowBounds();
       if (rowIndex < start || rowIndex >= end) return;
-      const hasTopBanner = hiddenBefore > 0 ? 1 : 0;
-      const childIdx = rowIndex - start + hasTopBanner;
-      const totalChildren = (end - start) + hasTopBanner + (hiddenAfter > 0 ? 1 : 0) + 1;
+      const childIdx = rowIndex - start + 1;
+      const totalChildren = (end - start) + 2;
       const vpH = Math.max(200, this.scrollHandle?.viewport_size?.()?.height || 600);
       const halfVp = vpH * 0.45;
 
-      let heightAbove = (this.rows[rowIndex]?.height || 24) * 0.5;
+      let heightAbove = getRowHeight(this.scrollWin, this.rows[rowIndex]) * 0.5;
       let aboveIdx = rowIndex;
       for (let i = rowIndex - 1; i >= start && heightAbove < halfVp; i--) {
-        heightAbove += this.rows[i]?.height || 24;
+        heightAbove += getRowHeight(this.scrollWin, this.rows[i]);
         aboveIdx = i;
       }
 
-      let heightBelow = (this.rows[rowIndex]?.height || 24) * 0.5;
+      let heightBelow = getRowHeight(this.scrollWin, this.rows[rowIndex]) * 0.5;
       let belowIdx = rowIndex;
       for (let i = rowIndex + 1; i < end && heightBelow < halfVp; i++) {
-        heightBelow += this.rows[i]?.height || 24;
+        heightBelow += getRowHeight(this.scrollWin, this.rows[i]);
         belowIdx = i;
       }
 
-      const childAbove = aboveIdx - start + hasTopBanner;
-      const childBelow = belowIdx - start + hasTopBanner;
+      const childAbove = aboveIdx - start + 1;
+      const childBelow = belowIdx - start + 1;
       const fromBottom = childIdx < totalChildren / 2;
 
       try {
-        // Push to the far edge first so GPUI's minimal-scroll reveals the centering offset reliably.
-        this.scrollHandle?.scroll_to_item?.(fromBottom ? Math.max(0, totalChildren - 1) : 0);
+        // Push to the far rendered row first so GPUI's minimal-scroll reveals the centering offset without flashing spacers.
+        const farRow = fromBottom ? Math.max(1, totalChildren - 2) : 1;
+        this.scrollHandle?.scroll_to_item?.(farRow);
       } catch {
         // Ignore transient scroll errors.
       }
@@ -791,7 +913,7 @@ export default class KelpieView extends View {
         wasExpanded &&
         row.kind === "tool-more" &&
         prevHdrIdx !== undefined &&
-        this.rowTopOffset(prevHdrIdx) + (this.rows[prevHdrIdx]?.height || 0) <= offsetY;
+        this.rowTopOffset(prevHdrIdx) + this.scrollWin.topSpacerDrift + getRowHeight(this.scrollWin, this.rows[prevHdrIdx]) <= offsetY;
 
       if (this.expandedTools.has(row.toolId)) this.expandedTools.delete(row.toolId);
       else this.expandedTools.add(row.toolId);
@@ -801,10 +923,9 @@ export default class KelpieView extends View {
         this.scrollToBottom(cx);
       } else if (hdrAboveViewport) {
         const nextHdrIdx = this.rowIndexMap.get(hdrKey);
-        const { start: offsetBase, end: offsetEnd, hiddenBefore } = this.visibleWindowBounds();
-        const hasMoreBanner = hiddenBefore > 0 ? 1 : 0;
+        const { start: offsetBase, end: offsetEnd } = this.visibleWindowBounds();
         if (nextHdrIdx !== undefined && nextHdrIdx >= offsetBase && nextHdrIdx < offsetEnd) {
-          this.scrollHandle.scroll_to_item(nextHdrIdx - offsetBase + hasMoreBanner);
+          this.scrollHandle.scroll_to_item(nextHdrIdx - offsetBase + 1);
         }
       }
       this.preserveFocusAfterToggle(cx);
@@ -835,6 +956,7 @@ export default class KelpieView extends View {
     const anchor = this.captureScrollAnchor();
     this.cotDefaultCollapsed = !this.cotDefaultCollapsed;
     this.collapsedCot.clear();
+    this.scrollWin.topSpacerDrift = 0;
     this.rebuildRows();
     this.restoreScrollAnchor(anchor, cx);
     this.preserveFocusAfterToggle(cx);
@@ -845,6 +967,7 @@ export default class KelpieView extends View {
     const anchor = this.captureScrollAnchor();
     this.toolsDefaultExpanded = !this.toolsDefaultExpanded;
     this.expandedTools.clear();
+    this.scrollWin.topSpacerDrift = 0;
     this.rebuildRows();
     this.restoreScrollAnchor(anchor, cx);
     this.preserveFocusAfterToggle(cx);
@@ -1062,7 +1185,9 @@ export default class KelpieView extends View {
 
     const showCtrlCHint = this.ctrlCPendingUntil > Date.now();
     const attachmentStrip = renderAttachmentStrip(this, t, monoFamily);
-    const { start: winStart, end: winEnd, hiddenBefore, hiddenAfter } = this.visibleWindowBounds();
+    const { start: winStart, end: winEnd, topSpacerH, bottomSpacerH } = this.visibleWindowBounds();
+    this.scrollWin.topSpacerHeight = topSpacerH;
+    const hasHiddenAfter = winEnd < this.rows.length;
     const visibleRows =
       winStart === 0 && winEnd === this.rows.length ? this.rows : this.rows.slice(winStart, winEnd);
     const showTopBar = !hasPaneHeader || this.connState !== "connected";
@@ -1075,16 +1200,17 @@ export default class KelpieView extends View {
       onRowClick: this._onRowClick,
       onLinkClick: this._onLinkClick,
       onSelectionChange: this._onSelectionChange,
+      onRowSizeChange: this._onRowSizeChange,
     });
     const renderedRows = new Array(visibleRows.length);
     for (let i = 0; i < visibleRows.length; i++) {
       renderedRows[i] = renderTimelineRow(visibleRows[i], t, rowCtx);
     }
-    const sentinelIndex = renderedRows.length + (hiddenBefore > 0 ? 1 : 0) + (hiddenAfter > 0 ? 1 : 0);
+    const sentinelIndex = renderedRows.length + 1;
     this.lastRenderedChildCount = sentinelIndex + 1;
     const showLatestPill =
       this.rows.length > 0 &&
-      (hiddenAfter > 0 || !this.autoFollow || this.isViewportClearlyAboveBottom(16));
+      (hasHiddenAfter || !this.autoFollow || this.isViewportClearlyAboveBottom(16));
     if (sentinelIndex !== this.lastRenderedSentinelIndex) {
       this.lastRenderedSentinelIndex = sentinelIndex;
       if (this.autoFollow && renderedRows.length > 0) {
@@ -1134,8 +1260,10 @@ export default class KelpieView extends View {
       .on_size_change((size, szCx) => {
         const zoom = s?.zoom || 1;
         const logicalW = Math.round((size.width || 800) / zoom);
-        if (Math.abs(logicalW - this.widthPx) > 8) {
-          this.widthPx = Math.max(280, logicalW);
+        const clampedW = Math.max(280, logicalW);
+        if (Math.abs(clampedW - this.widthPx) > 8) {
+          this.widthPx = clampedW;
+          clearScrollMeasurements(this.scrollWin);
           this.rebuildRows();
           szCx.notify();
         }
@@ -1149,11 +1277,53 @@ export default class KelpieView extends View {
           .min_h(0)
           .min_w(0)
           .relative()
+          .on_mouse_down("left", (e) => {
+            const zoom = s?.zoom || 1;
+            const localX = e?.local_position?.x;
+            const boundsW = e?.bounds?.width;
+            if (Number.isFinite(localX) && Number.isFinite(boundsW) && (boundsW - localX) / zoom <= 22) {
+              this.pointerInScrollbar = true;
+              this.pointerInContent = false;
+            } else {
+              this.pointerInScrollbar = false;
+              this.pointerInContent = true;
+            }
+          })
+          .on_window_mouse_move((e, moveCx) => {
+            if (!this.pointerInScrollbar && !this.pointerInContent) return;
+            if (e?.pressed_button !== "left") {
+              this.pointerInScrollbar = false;
+              this.pointerInContent = false;
+              return;
+            }
+            if (!this.pointerInScrollbar) return;
+            const now = Date.now();
+            if (now - this.lastScrollDragCheckAt < 32) return;
+            this.lastScrollDragCheckAt = now;
+            const shifted = this.syncWindowToScroll(moveCx);
+            if (!shifted) this.reconcileAutoFollow(moveCx);
+          })
+          .on_window_mouse_up("left", (_e, upCx) => {
+            const wasScrollbar = this.pointerInScrollbar;
+            const wasActive = wasScrollbar || this.pointerInContent;
+            this.pointerInScrollbar = false;
+            this.pointerInContent = false;
+            if (wasActive) this.syncWindowToScroll(upCx);
+            if (wasScrollbar && upCx?.timer?.after) {
+              upCx.timer.after(0, (tCx) => {
+                if (this.closed) return;
+                const shifted = this.syncWindowToScroll(tCx);
+                if (!shifted) this.reconcileAutoFollow(tCx);
+              });
+            }
+          })
           .on_scroll_wheel((e, wheelCx) => {
-            if (e?.delta?.y > 2 && this.autoFollow) {
+            const dy = e?.delta?.y || 0;
+            const scrollDir = dy > 0 ? "up" : dy < 0 ? "down" : null;
+            if (dy > 2 && this.autoFollow) {
               this.autoFollow = false;
               wheelCx.notify();
-            } else if (e?.delta?.y < -2 && !this.autoFollow && hiddenAfter === 0) {
+            } else if (dy < -2 && !this.autoFollow && !hasHiddenAfter) {
               const offset = this.scrollHandle.offset();
               const vp = this.scrollHandle.viewport_size();
               const content = this.scrollHandle.content_size();
@@ -1162,6 +1332,8 @@ export default class KelpieView extends View {
                 wheelCx.notify();
               }
             }
+            this.syncWindowToScroll(wheelCx, scrollDir);
+            this.schedulePostWheelSync(wheelCx);
           })
           .when(this.rows.length === 0, (el) => el.child(renderEmptyState(this, t)))
           .when(this.rows.length > 0, (el) =>
@@ -1172,76 +1344,9 @@ export default class KelpieView extends View {
                 .min_w(0)
                 .overflow_y_scrollbar()
                 .track_scroll(this.scrollHandle)
-                .when(hiddenBefore > 0, (tl) =>
-                  tl.child(
-                    h_flex()
-                      .id("kelpie-load-earlier")
-                      .w_full()
-                      .py(6)
-                      .justify_center()
-                      .cursor_pointer()
-                      .on_click((_e, clickCx) => {
-                        const prevStart = winStart;
-                        const nextStart = Math.max(0, prevStart - this.windowStep);
-                        const nextEnd = Math.min(this.rows.length, nextStart + this.visibleRowLimit);
-                        this.windowEnd = nextEnd >= this.rows.length ? null : nextEnd;
-                        this.autoFollow = false;
-                        clickCx.notify();
-                        const seamChild = prevStart - nextStart + (nextStart > 0 ? 1 : 0);
-                        clickCx.timer.after(0, () => {
-                          if (!this.closed) {
-                            try {
-                              this.scrollHandle?.scroll_to_item?.(Math.max(0, seamChild));
-                            } catch {
-                              // Ignore transient scroll errors.
-                            }
-                          }
-                        });
-                      })
-                      .child(
-                        div()
-                          .px(10)
-                          .py(3)
-                          .rounded(10)
-                          .bg(t.surface)
-                          .border_1()
-                          .border_color(t.border)
-                          .text_size(11)
-                          .text_color(t.accent)
-                          .child(`Show earlier (${hiddenBefore} hidden rows)`)
-                      )
-                  )
-                )
+                .child(div().id("kelpie-spacer-top").h(topSpacerH).w_full().flex_none())
                 .children(renderedRows)
-                .when(hiddenAfter > 0, (tl) =>
-                  tl.child(
-                    h_flex()
-                      .id("kelpie-load-newer")
-                      .w_full()
-                      .py(6)
-                      .justify_center()
-                      .cursor_pointer()
-                      .on_click((_e, clickCx) => {
-                        const prevEnd = winEnd;
-                        const nextEnd = Math.min(this.rows.length, prevEnd + this.windowStep);
-                        this.windowEnd = nextEnd >= this.rows.length ? null : nextEnd;
-                        clickCx.notify();
-                      })
-                      .child(
-                        div()
-                          .px(10)
-                          .py(3)
-                          .rounded(10)
-                          .bg(t.surface)
-                          .border_1()
-                          .border_color(t.border)
-                          .text_size(11)
-                          .text_color(t.accent)
-                          .child(`Show newer (${hiddenAfter} hidden rows)`)
-                      )
-                  )
-                )
-                .child(div().h(8).w_full().flex_none())
+                .child(div().id("kelpie-spacer-bottom").h(bottomSpacerH).w_full().flex_none())
             )
           )
           .when(showLatestPill, (el) =>

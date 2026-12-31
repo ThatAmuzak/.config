@@ -35,9 +35,10 @@ export function renderStartupContextSummary(view, t) {
     }
   }
   if (Array.isArray(meta.commands) && meta.commands.length > 0) {
-    const isAgy = (meta.harness || view.viewProps.harness) === "agy";
+    const harness = String(meta.harness || view.viewProps.harness || "").trim().toLowerCase();
+    const isAcpHarness = harness === "agy" || harness === "opencode";
     for (const c of meta.commands) {
-      if (c?.name && (c.source === "skill" || (isAgy && c.source === "native"))) {
+      if (c?.name && (c.source === "skill" || (isAcpHarness && c.source === "native"))) {
         addSkill(c.name, c.source);
       }
     }
@@ -139,8 +140,10 @@ export function renderTopBar(view, t, monoFamily, hasPaneHeader) {
     view.connNextRetryMs && view.connNextRetryMs > 0
       ? `${Math.max(1, Math.round(view.connNextRetryMs / 1000))}s`
       : "";
-  const statusLabel =
-    view.connState === "connecting"
+  const isReloading = view.connState !== "connected" && view.connPhase === "reloading";
+  const statusLabel = isReloading
+    ? "reloading daemon…"
+    : view.connState === "connecting"
       ? "connecting"
       : isReconnecting
         ? `reconnecting${view.connAttempt ? ` (#${view.connAttempt})` : ""}${retrySec ? ` · ${retrySec}` : ""}`
@@ -157,7 +160,7 @@ export function renderTopBar(view, t, monoFamily, hasPaneHeader) {
                   : "ready";
   const statusColor =
     view.connState !== "connected"
-      ? view.connState === "connecting"
+      ? view.connState === "connecting" || isReloading
         ? t.ansi3
         : t.ansi1
       : meta.status === "working" || streaming

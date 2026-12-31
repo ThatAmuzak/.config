@@ -1,6 +1,6 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions } from "herdr";
+import { agents, terminals, panes, focused, spaces, hc, exec, run, shared, setShared, setAgentOrder, window, layoutOptions } from "herdr";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
@@ -9,12 +9,83 @@ const KELPIE_MOD = "kelpie";
 const KELPIE_ICON_PATH = "mods/kelpie/assets/kelpie.png";
 const SHARED_KELPIE_PANES_KEY = "kelpie.panes";
 const SHARED_KELPIE_SESSIONS_KEY = "kelpie.sessions";
+const SHARED_DAEMON_SUBAGENTS_KEY = "auto-agents.daemonSubagents";
+const SHARED_KEEP_OPEN_KEY = "auto-agents.keepOpenSessions";
+const AGENTS_TAB_RE = /^Agents(?: (\d+))?$/;
+const AGENTS_TAB_PREFIX = "tbagt";
+const MAX_PANES_PER_TAB = 4;
 export const groupedBySpace = () => shared("agents.sort") === "grouped";
+
+function isAgentsTab(tab) {
+  if (!tab) return false;
+  if (AGENTS_TAB_RE.test(tab.name ?? "")) return true;
+  return typeof tab.id === "string" && tab.id.startsWith(AGENTS_TAB_PREFIX);
+}
+
+function nextAgentsTabName(space) {
+  const used = new Set(
+    (space?.tabs ?? [])
+      .map(t => t.name)
+      .filter(n => AGENTS_TAB_RE.test(n ?? ""))
+  );
+  if (!used.has("Agents")) return "Agents";
+  let n = 2;
+  while (used.has(`Agents ${n}`)) n += 1;
+  return `Agents ${n}`;
+}
+
+function parseJsonOutput(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  try {
+    return JSON.parse(raw.trim());
+  } catch {
+    return null;
+  }
+}
+
+function parkedDaemonSubagents(kelpieDone = null, liveKelpieAddrs = null) {
+  // Always read shared() during render so GPUI subscribes reactively to updates.
+  const raw = shared(SHARED_DAEMON_SUBAGENTS_KEY);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const liveIds = liveKelpieAddrs ?? new Set();
+  const out = [];
+  for (const [key, s] of Object.entries(raw)) {
+    if (!s || typeof s !== "object") continue;
+    const address = String(s.id || key || "").trim();
+    if (!address || liveIds.has(address)) continue;
+    const harness = String(s.harness || "").trim().toLowerCase();
+    const programName = kelpieHarnessName(harness);
+    const status = normalizeKelpieStatus(s.status, address, false, kelpieDone);
+    out.push({
+      address,
+      pane: null,
+      name: s.sessionName || s.template || programName || address,
+      template: s.template || null,
+      program: {
+        key: harness ? `kelpie-${harness}` : "kelpie",
+        name: programName,
+        icon: KELPIE_ICON_PATH,
+        tint: false,
+        agent: true,
+      },
+      status,
+      state: "live",
+      parent: s.parent || null,
+      harness,
+      cwd: s.cwd || "",
+      space: s.space || "",
+      isKelpie: true,
+      isParkedDaemon: true,
+    });
+  }
+  return out;
+}
 
 function kelpieHarnessName(harness) {
   const h = String(harness || "").trim().toLowerCase();
   if (h === "agy") return "Kelpie-Agy";
   if (h === "pi") return "Kelpie-Pi";
+  if (h === "opencode") return "Kelpie-OpenCode";
   return "Kelpie";
 }
 
@@ -196,6 +267,7 @@ export class AgentList {
     this.restoringPins = new Set();
     this.kelpieDone = new Set();
     this.kelpiePrev = new Map();
+    this.openingSubagents = new Set();
     try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
     catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
@@ -355,14 +427,120 @@ export class AgentList {
       .child(mark(t, a.status, byPriority && !a.pinned));
   }
 
+  openParkedSubagent(k, cx) {
+    const sid = k?.address;
+    if (!sid || this.openingSubagents.has(sid)) return;
+
+    // Guard against stale parked state or rapid clicks if a live kelpie pane already exists.
+    const allPanes = panes();
+    const metaMap = shared(SHARED_KELPIE_PANES_KEY);
+    const sessMap = shared(SHARED_KELPIE_SESSIONS_KEY);
+    const existing = allPanes.find(p => {
+      if (p.mod !== KELPIE_MOD) return false;
+      const meta = metaMap && typeof metaMap === "object" ? metaMap[p.pane] : null;
+      const sess = sessMap && typeof sessMap === "object" ? sessMap[p.pane] : null;
+      return (meta?.sessionId || sess?.sessionId) === sid;
+    });
+    if (existing) {
+      run("pane.focus", { pane: existing.pane });
+      run("kelpie.focus");
+      return;
+    }
+
+    this.openingSubagents.add(sid);
+    const prevKeepRaw = shared(SHARED_KEEP_OPEN_KEY);
+    const nextKeep = prevKeepRaw && typeof prevKeepRaw === "object" && !Array.isArray(prevKeepRaw)
+      ? { ...prevKeepRaw }
+      : {};
+    nextKeep[sid] = Date.now();
+    setShared(SHARED_KEEP_OPEN_KEY, nextKeep);
+
+    cx.spawn(async taskCx => {
+      let opened = false;
+      try {
+        const allSpaces = spaces().filter(sp => !sp.machine);
+        const spaceById = new Map(allSpaces.map(sp => [sp.id, sp]));
+        let spaceId = k.space && spaceById.has(k.space) ? k.space : null;
+        if (!spaceId) {
+          spaceId = allSpaces.find(sp => sp.active)?.id ?? allSpaces[0]?.id ?? null;
+        }
+        const space = spaceId ? spaceById.get(spaceId) : null;
+        if (!spaceId || !space) return;
+
+        let targetTabId = null;
+        let anchorPaneId = null;
+        for (const tab of space.tabs ?? []) {
+          if (!isAgentsTab(tab)) continue;
+          const tabPanes = allPanes.filter(p => p.tab === tab.id);
+          if (tabPanes.length > 0 && tabPanes.length < MAX_PANES_PER_TAB) {
+            targetTabId = tab.id;
+            anchorPaneId = tabPanes.length === 3 ? tabPanes[0].pane : tabPanes[tabPanes.length - 1].pane;
+            break;
+          }
+        }
+
+        const modProps = {
+          sessionId: sid,
+          harness: k.harness || "pi",
+          cwd: k.cwd || "",
+          name: k.name || sid,
+          space: spaceId,
+          isSubagent: true,
+          ...(k.parent ? { parent: k.parent } : {}),
+        };
+
+        const execRes = targetTabId && anchorPaneId
+          ? await exec(
+              "herdr-app",
+              [
+                "do",
+                "pane.split",
+                JSON.stringify({ direction: "right", pane: anchorPaneId, mod: KELPIE_MOD, props: modProps }),
+              ],
+              { timeout: 5000 }
+            )
+          : await exec(
+              "herdr-app",
+              [
+                "do",
+                "tab.new",
+                JSON.stringify({ name: nextAgentsTabName(space), space: spaceId, mod: KELPIE_MOD, props: modProps, focus: true }),
+              ],
+              { timeout: 5000 }
+            );
+
+        if (execRes.code !== 0) return;
+        const result = parseJsonOutput(execRes.stdout);
+        const paneId = result?.pane || null;
+        if (!paneId) return;
+        opened = true;
+        run("pane.focus", { pane: paneId });
+        run("kelpie.focus");
+      } finally {
+        if (!opened) {
+          const curRaw = shared(SHARED_KEEP_OPEN_KEY);
+          if (curRaw && typeof curRaw === "object" && sid in curRaw) {
+            const cleaned = { ...curRaw };
+            delete cleaned[sid];
+            setShared(SHARED_KEEP_OPEN_KEY, cleaned);
+          }
+        }
+        this.openingSubagents.delete(sid);
+        taskCx.notify();
+      }
+    });
+  }
+
   subRow(t, parent, { terminal: k, status, lines }, shown, listed, byPriority) {
     const pic = appIcon(k.program, 14, t);
     return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-      .on_click(() => {
+      .on_click((_e, cx) => {
         if (k.isKelpie && k.pane) {
           run("pane.focus", { pane: k.pane });
           run("kelpie.focus");
+        } else if (k.isParkedDaemon) {
+          this.openParkedSubagent(k, cx);
         } else {
           run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address });
         }
@@ -432,6 +610,14 @@ export class AgentList {
         state: "live",
         isKelpie: true,
       });
+    }
+    const liveKelpieAddrs = new Set(kelpieList.map(a => a.address));
+    const parkedList = parkedDaemonSubagents(this.kelpieDone, liveKelpieAddrs);
+    const parkedIds = new Set(parkedList.map(k => k.address));
+    for (const k of parkedList) {
+      if (!k.parent || (!listed.has(k.parent) && !parkedIds.has(k.parent))) continue;
+      if (!families.has(k.parent)) families.set(k.parent, []);
+      families.get(k.parent).push(k);
     }
     const tree = (parent, lead = []) => {
       const members = families.get(parent) ?? [];

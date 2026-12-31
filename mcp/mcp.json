@@ -1,0 +1,33 @@
+{
+  "mcpServers": {
+    "blender": {
+      "command": "C:\\Users\\risha\\.local\\bin\\uvx.EXE",
+      "args": [
+        "mcp-for-blender"
+      ],
+      "env": {
+        "DISABLE_TELEMETRY": "true",
+        "BLENDER_MCP_SAFE_MODE": "0"
+      }
+    },
+    "cap": {
+      "command": "C:\\Users\\risha\\AppData\\Local\\Cap\\cap-cli.exe",
+      "args": [
+        "mcp",
+        "serve",
+        "--studio"
+      ],
+      "cwd": "C:/tmp",
+      "disabled": true
+    },
+    "playwright": {
+      "command": "C:\\Users\\risha\\scoop\\apps\\nodejs\\current\\npx.cmd",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest",
+        "--caps=devtools"
+      ],
+      "disabled": true
+    }
+  }
+}

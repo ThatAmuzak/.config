@@ -205,8 +205,11 @@ export function expandAttachmentsForPrompt(text, images = [], attachments = []) 
       const { kind, mimeType } = classifyFileKind(filePath);
       const effectiveKind = att.kind || kind;
       const effectiveMime = att.mimeType || mimeType;
+      const isSvg =
+        String(effectiveMime || "").split(";")[0].trim().toLowerCase() === "image/svg+xml" ||
+        path.extname(filePath).toLowerCase() === ".svg";
 
-      if (effectiveKind === "image") {
+      if (effectiveKind === "image" && !isSvg) {
         try {
           const stat = fs.statSync(filePath);
           if (stat.isFile() && stat.size > 0 && stat.size <= MAX_INLINE_IMAGE_BYTES) {

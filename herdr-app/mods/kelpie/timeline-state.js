@@ -172,10 +172,16 @@ export function applySnapshot(state, snapshot) {
       queue: snapshot.session.queue || { steering: [], followUp: [] },
     };
   }
-  hydrateItems(state, Array.isArray(snapshot.timeline) ? snapshot.timeline : []);
-  state.seq = Number.isInteger(snapshot.seq) ? snapshot.seq : 0;
+  const isDelta = snapshot.mode === "delta" && !Array.isArray(snapshot.timeline);
+  if (!isDelta) {
+    hydrateItems(state, Array.isArray(snapshot.timeline) ? snapshot.timeline : []);
+    state.seq = Number.isInteger(snapshot.seq) ? snapshot.seq : 0;
+  }
   if (Array.isArray(snapshot.events)) {
     for (const ev of snapshot.events) applyEvent(state, ev);
+  }
+  if (isDelta && Number.isInteger(snapshot.seq) && snapshot.seq > state.seq) {
+    state.seq = snapshot.seq;
   }
 }
 
@@ -492,6 +498,7 @@ export function applyEvent(state, event) {
       item.args = event.args ?? item.args;
       item.status = "running";
       if (Array.isArray(event.diffs)) item.diffs = event.diffs;
+      if (Array.isArray(event.media) && event.media.length > 0) item.media = event.media;
       if (event.filePath) item.filePath = event.filePath;
       bumpRev(item);
       break;

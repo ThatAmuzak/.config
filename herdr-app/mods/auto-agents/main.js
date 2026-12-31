@@ -31,6 +31,8 @@ const SHARED_PANES_KEY = "kelpie.panes";
 const SHARED_PENDING_CLOSES_KEY = "kelpie.pendingCloses";
 const SHARED_BALANCED_KEY = "auto-agents.balancedTabs";
 const SHARED_SURFACED_REMOTE_KEY = "auto-agents.surfacedRemoteSessions";
+const SHARED_DAEMON_SUBAGENTS_KEY = "auto-agents.daemonSubagents";
+const SHARED_KEEP_OPEN_KEY = "auto-agents.keepOpenSessions";
 const HEADLESS_DESKTOP_GRACE_MS = 1500;
 const NEW_SPACE_SETTLE_GRACE_MS = 3000;
 const MAX_REMOTE_SURFACE_ATTEMPTS = 3;
@@ -257,6 +259,7 @@ export default class AutoAgents extends View {
     this.daemonRemoving = new Set();
     this.remoteSurfacedSessions = new Set();
     this.remoteSurfaceFailures = new Map();
+    this.lastDaemonSubagentsJson = "";
     this.lastActiveFocusKey = "";
 
     this.busy = false;
@@ -410,10 +413,26 @@ export default class AutoAgents extends View {
         }
       }
     }
+    const closedPaneSessions = [];
     for (const [sid, info] of this.daemonPaneBySession) {
       if (!world.livePaneIds.has(info.paneId)) {
         this.daemonPaneBySession.delete(sid);
         this.daemonParking.delete(sid);
+        closedPaneSessions.push(sid);
+      }
+    }
+    if (closedPaneSessions.length > 0) {
+      const keepRaw = shared(SHARED_KEEP_OPEN_KEY);
+      if (keepRaw && typeof keepRaw === "object" && !Array.isArray(keepRaw)) {
+        let keepChanged = false;
+        const nextKeep = { ...keepRaw };
+        for (const sid of closedPaneSessions) {
+          if (sid in nextKeep) {
+            delete nextKeep[sid];
+            keepChanged = true;
+          }
+        }
+        if (keepChanged) setShared(SHARED_KEEP_OPEN_KEY, nextKeep);
       }
     }
     for (const [addr, info] of this.assigning) {
@@ -739,6 +758,7 @@ export default class AutoAgents extends View {
   }
 
   async reconcileDaemonSubagents({ daemonState, world, tabOccupancy, tabPaneList, now }) {
+    const pollStartedAt = Date.now();
     let fetched = await fetchDaemonSessions(daemonState);
     if (!fetched.ok) {
       const refreshedState = await this.getDaemonState(true);
@@ -750,7 +770,7 @@ export default class AutoAgents extends View {
     const allSessions = fetched.sessions;
     const daemonById = new Map(allSessions.map((s) => [s.id, s]));
 
-    await this.reconcileRemoteDaemonSessions({ daemonState, allSessions, daemonById, world, now });
+    await this.reconcileRemoteDaemonSessions({ daemonState, allSessions, daemonById, world, now, pollStartedAt });
 
     const subagents = allSessions.filter((s) => isManagedDaemonSubagent(s));
     const liveIds = new Set(subagents.map((s) => s.id));
@@ -796,6 +816,7 @@ export default class AutoAgents extends View {
           pane: paneId,
           sessionId: s.id,
           isSubagent: true,
+          parent: s.parent || prev?.parent || null,
           harness: s.harness || prev?.harness || "",
           model: modelLabel || prev?.model || "",
           thinkingLevel: s.thinkingLevel ?? prev?.thinkingLevel ?? null,
@@ -808,6 +829,7 @@ export default class AutoAgents extends View {
           !prev ||
           prev.sessionId !== nextEntry.sessionId ||
           prev.isSubagent !== true ||
+          prev.parent !== nextEntry.parent ||
           prev.harness !== nextEntry.harness ||
           prev.model !== nextEntry.model ||
           prev.thinkingLevel !== nextEntry.thinkingLevel ||
@@ -821,6 +843,44 @@ export default class AutoAgents extends View {
       }
       if (changed) setShared(SHARED_PANES_KEY, cur);
     }
+
+    const nextSubagentsMap = {};
+    for (const s of subagents) {
+      nextSubagentsMap[s.id] = {
+        id: s.id,
+        parent: s.parent || null,
+        harness: s.harness || "",
+        cwd: s.cwd || "",
+        status: s.status || "idle",
+        sessionName: s.sessionName || s.template || s.id,
+        template: s.template || null,
+        space:
+          findDaemonSessionSpaceId(
+            s, daemonById, world.termByAddr, world.spaceById, world.activeSpaceId, world.allSpaces
+          ) || "",
+        updatedAt: Number(s.idleSince ?? s.lastTurnCompletedAt ?? s.statusChangedAt ?? s.updatedAt ?? 0),
+        paneId: this.daemonPaneBySession.get(s.id)?.paneId || null,
+      };
+    }
+    const nextSubagentsJson = JSON.stringify(nextSubagentsMap);
+    if (nextSubagentsJson !== this.lastDaemonSubagentsJson) {
+      this.lastDaemonSubagentsJson = nextSubagentsJson;
+      setShared(SHARED_DAEMON_SUBAGENTS_KEY, nextSubagentsMap);
+    }
+
+    const keepOpenRaw = shared(SHARED_KEEP_OPEN_KEY);
+    const keepOpen =
+      keepOpenRaw && typeof keepOpenRaw === "object" && !Array.isArray(keepOpenRaw)
+        ? { ...keepOpenRaw }
+        : {};
+    let keepOpenChanged = false;
+    for (const sid of Object.keys(keepOpen)) {
+      if (!liveIds.has(sid)) {
+        delete keepOpen[sid];
+        keepOpenChanged = true;
+      }
+    }
+    if (keepOpenChanged) setShared(SHARED_KEEP_OPEN_KEY, keepOpen);
 
     const prevFocused = focused();
     let createdInBgSplit = false;
@@ -935,7 +995,12 @@ export default class AutoAgents extends View {
     }
 
     for (const s of subagents) {
-      if (s.status !== "idle" || !daemonHasBeenActive(s, this.daemonSeenWorking) || this.daemonParking.has(s.id)) {
+      if (
+        s.status !== "idle" ||
+        !daemonHasBeenActive(s, this.daemonSeenWorking) ||
+        this.daemonParking.has(s.id) ||
+        keepOpen[s.id]
+      ) {
         continue;
       }
       const mapped = this.daemonPaneBySession.get(s.id);
@@ -955,13 +1020,62 @@ export default class AutoAgents extends View {
     );
   }
 
-  async reconcileRemoteDaemonSessions({ daemonState, allSessions, daemonById, world, now }) {
+  async reconcileRemoteDaemonSessions({ daemonState, allSessions, daemonById, world, now, pollStartedAt = now }) {
     const rawSurfaced = shared(SHARED_SURFACED_REMOTE_KEY);
     const surfaced = rawSurfaced && typeof rawSurfaced === "object" ? { ...rawSurfaced } : {};
     let surfacedChanged = false;
 
+    const sessRaw = shared(SHARED_SESSIONS_KEY);
+    const sessionsMap = sessRaw && typeof sessRaw === "object" ? { ...sessRaw } : {};
+    let sessionsChanged = false;
+
+    const panesRaw = shared(SHARED_PANES_KEY);
+    const panesMap = panesRaw && typeof panesRaw === "object" ? { ...panesRaw } : {};
+    let panesChanged = false;
+
+    const flipsRaw = shared(SHARED_FLIPS_KEY);
+    const flipsMap = flipsRaw && typeof flipsRaw === "object" ? { ...flipsRaw } : {};
+    let flipsChanged = false;
+
+    const closedPaneIds = new Set();
+    const parkedTermsToKill = [];
+
+    const closeDeadKelpiePane = (paneId, sid) => {
+      if (paneId && world.livePaneIds.has(paneId) && !closedPaneIds.has(paneId)) {
+        closedPaneIds.add(paneId);
+        run("pane.close", { pane: paneId });
+      }
+      if (sid) {
+        this.daemonPaneBySession.delete(sid);
+        this.daemonParking.delete(sid);
+      }
+      if (paneId && paneId in sessionsMap) {
+        delete sessionsMap[paneId];
+        sessionsChanged = true;
+      }
+      if (paneId && paneId in panesMap) {
+        delete panesMap[paneId];
+        panesChanged = true;
+      }
+      if (paneId) {
+        for (const [tid, rec] of Object.entries(flipsMap)) {
+          if (rec && typeof rec === "object" && rec.paneId === paneId && !rec.transition) {
+            delete flipsMap[tid];
+            flipsChanged = true;
+            const liveTerm = world.termByAddr.get(tid);
+            const shownElsewhere = world.allPanes.some((p) => p.terminal === tid && p.pane !== paneId);
+            if (liveTerm?.state === "live" && !shownElsewhere) {
+              parkedTermsToKill.push(tid);
+            }
+          }
+        }
+      }
+    };
+
     for (const sid of Object.keys(surfaced)) {
       if (!daemonById.has(sid)) {
+        const rec = surfaced[sid];
+        closeDeadKelpiePane(rec?.paneId || null, sid);
         delete surfaced[sid];
         this.remoteSurfacedSessions.delete(sid);
         this.remoteSurfaceFailures.delete(sid);
@@ -975,6 +1089,41 @@ export default class AutoAgents extends View {
         this.remoteSurfacedSessions.delete(sid);
         this.remoteSurfaceFailures.delete(sid);
       }
+    }
+
+    // Reconcile any live desktop kelpie pane whose tracked daemon session has been closed externally.
+    const orphanGraceCutoff = pollStartedAt - 2000;
+    const activeFlipTransitionsByPane = new Set();
+    for (const rec of Object.values(flipsMap)) {
+      if (rec && typeof rec === "object" && rec.paneId && rec.transition) {
+        activeFlipTransitionsByPane.add(rec.paneId);
+      }
+    }
+
+    const liveKelpiePaneIds = new Set(
+      world.allPanes.filter((p) => p.mod === KELPIE_MOD).map((p) => p.pane)
+    );
+    for (const paneId of liveKelpiePaneIds) {
+      if (closedPaneIds.has(paneId) || activeFlipTransitionsByPane.has(paneId)) continue;
+      const meta = panesMap[paneId];
+      const sess = sessionsMap[paneId];
+      const sid = (meta?.sessionId || sess?.sessionId || "").trim();
+      if (!sid || daemonById.has(sid)) continue;
+      const updatedAt = Math.max(Number(meta?.updatedAt) || 0, Number(sess?.updatedAt) || 0);
+      if (updatedAt > orphanGraceCutoff) continue;
+      closeDeadKelpiePane(paneId, sid);
+    }
+
+    if (sessionsChanged) setShared(SHARED_SESSIONS_KEY, sessionsMap);
+    if (panesChanged) setShared(SHARED_PANES_KEY, panesMap);
+    if (flipsChanged) setShared(SHARED_FLIPS_KEY, flipsMap);
+    if (parkedTermsToKill.length > 0) {
+      await Promise.allSettled(
+        parkedTermsToKill.map(async (tid) => {
+          run("terminal.kill", { terminal: tid });
+          await hc(["rm", tid]).catch(() => {});
+        })
+      );
     }
 
     const createdSpacesByName = new Map();

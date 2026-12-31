@@ -7,6 +7,8 @@
     "start": "node ./launcher.mjs",
     "status": "node ./launcher.mjs --status",
     "stop": "node ./launcher.mjs --stop",
+    "reload": "node ./launcher.mjs --reload",
+    "restart": "node ./launcher.mjs --restart",
     "test": "node --test test/*.test.mjs"
   }
 }

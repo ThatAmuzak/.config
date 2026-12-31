@@ -1,7 +1,9 @@
 export const BUILTIN_COMMANDS = [
   { name: "search", description: "Search messages in this conversation (exact match)", source: "builtin", immediate: true },
   { name: "tree", description: "Browse and jump to any branch in the session tree", source: "builtin", immediate: true },
+  { name: "models", description: "Switch active session model", source: "builtin", immediate: true },
   { name: "resume", description: "Browse and resume a past conversation", source: "builtin", immediate: true },
+  { name: "new", description: "Start a fresh conversation", source: "builtin", immediate: true },
   { name: "clear", description: "Start a fresh conversation", source: "builtin", immediate: true },
   { name: "exit", description: "Close this agent session", source: "builtin", immediate: true },
   { name: "quit", description: "Close this agent session", source: "builtin", immediate: true },

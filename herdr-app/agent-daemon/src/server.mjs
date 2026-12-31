@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import { MobileSyncBuffer } from "./mobile-sync.mjs";
 import { authenticateMobileToken, isMobileTokenIdActive } from "./mobile-tokens.mjs";
 import { formatError } from "./protocol.mjs";
 import { sanitizeSessionOptions } from "./registry.mjs";
@@ -44,7 +45,19 @@ function extractBearerToken(req) {
   return match ? match[1].trim() : "";
 }
 
-export function createDaemonServer({ config, registry, startedAt, codeMtime = 0, token, onShutdown }) {
+export function createDaemonServer({
+  config,
+  registry,
+  startedAt,
+  codeMtime = 0,
+  hostCodeMtime = 0,
+  reloadGeneration = 0,
+  getReloadState = null,
+  token,
+  onShutdown,
+  onReload = null,
+  attachServer = true,
+}) {
   const expectedTokenDigest = token ? digestToken(token) : null;
   const clients = new Set();
   const hostCheckOptions = {
@@ -92,7 +105,7 @@ export function createDaemonServer({ config, registry, startedAt, codeMtime = 0,
     closeRevokedWs,
   });
 
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (req, res) => {
     if (!req.headers.host || !String(req.headers.host).trim()) {
       sendJson(res, 400, { ok: false, error: "Missing Host header" });
       return;
@@ -145,6 +158,7 @@ export function createDaemonServer({ config, registry, startedAt, codeMtime = 0,
         sendJson(res, 200, { ok: true });
         return;
       }
+      const reloadState = typeof getReloadState === "function" ? getReloadState() : null;
       sendJson(res, 200, {
         ok: true,
         pid: process.pid,
@@ -152,8 +166,14 @@ export function createDaemonServer({ config, registry, startedAt, codeMtime = 0,
         protocolVersion: config.protocolVersion,
         startedAt,
         codeMtime,
+        hostCodeMtime,
+        reloadGeneration,
+        supportsHotReload: typeof onReload === "function",
+        reloading: Boolean(reloadState?.reloading),
         harnesses: registry.listHarnesses(),
         sessionCount: registry.listSessions().length,
+        busySessionCount:
+          typeof registry.getBusySessionCount === "function" ? registry.getBusySessionCount() : 0,
       });
       return;
     }
@@ -212,15 +232,37 @@ export function createDaemonServer({ config, registry, startedAt, codeMtime = 0,
         return;
       }
 
+      if (method === "POST" && pathname === "/reload") {
+        if (auth.kind !== "desktop") {
+          sendJson(res, 403, { ok: false, error: "Forbidden for mobile token" });
+          return;
+        }
+        if (typeof onReload !== "function") {
+          sendJson(res, 501, { ok: false, error: "Hot reload is not enabled on this server" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        try {
+          const result = await onReload(body || {});
+          sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          const status = err?.code === "RELOAD_IN_PROGRESS" ? 409 : 400;
+          sendJson(res, status, { ok: false, error: formatError(err), code: err?.code || undefined });
+        }
+        return;
+      }
+
       if (method === "POST" && pathname === "/shutdown") {
         if (auth.kind !== "desktop") {
           sendJson(res, 403, { ok: false, error: "Forbidden for mobile token" });
           return;
         }
-        sendJson(res, 200, { ok: true, shuttingDown: true });
+        const body = await readJsonBody(req);
+        const preserveSessions = body?.preserveSessions === true;
+        sendJson(res, 200, { ok: true, shuttingDown: true, preserveSessions });
         if (onShutdown) {
           setImmediate(() => {
-            void onShutdown();
+            void onShutdown(body || {});
           });
         }
         return;
@@ -336,9 +378,9 @@ export function createDaemonServer({ config, registry, startedAt, codeMtime = 0,
       const status = msg.startsWith("Session not found:") ? 404 : 400;
       sendJson(res, status, { ok: false, error: msg });
     }
-  });
+  };
 
-  server.on("upgrade", (req, socket, head) => {
+  const handleUpgrade = (req, socket, head) => {
     const onEarlyError = () => {
       try {
         socket.destroy();
@@ -408,8 +450,14 @@ export function createDaemonServer({ config, registry, startedAt, codeMtime = 0,
       return;
     }
 
+    const isMobileV2 =
+      reqUrl.searchParams.get("client") === "mobile" && reqUrl.searchParams.get("v") === "2";
+
     const ws = handleWebSocketUpgrade(req, socket, head, {
       ...hostCheckOptions,
+      enableDeflate: isMobileV2,
+      deflateWindowBits: 12,
+      deflateLevel: 3,
       pingIntervalMs: config.wsPingIntervalMs,
       authCheckIntervalMs: config.wsAuthCheckIntervalMs,
       onPingTick: (conn) => {
@@ -425,6 +473,11 @@ export function createDaemonServer({ config, registry, startedAt, codeMtime = 0,
 
     ws.authScope = auth.kind;
     ws.mobileTokenId = auth.tokenId;
+    ws.isMobileV2 = isMobileV2;
+    if (isMobileV2) {
+      ws.mobileSync = new MobileSyncBuffer(ws, registry);
+      registry.registerMobileV2Client(ws);
+    }
 
     clients.add(ws);
     ws.on("message", (text) => {
@@ -432,29 +485,67 @@ export function createDaemonServer({ config, registry, startedAt, codeMtime = 0,
     });
     ws.on("close", () => {
       clients.delete(ws);
+      ws.mobileSync?.dispose();
       registry.unsubscribeAll(ws);
     });
     ws.on("error", () => {
       clients.delete(ws);
+      ws.mobileSync?.dispose();
       registry.unsubscribeAll(ws);
     });
     ws.sendJson({
       type: "hello",
-      protocolVersion: config.protocolVersion,
+      protocolVersion: isMobileV2 ? 2 : config.protocolVersion,
       daemonVersion: config.daemonVersion,
       pid: process.pid,
+      reloadGeneration,
       harnesses: registry.listHarnesses(),
     });
-  });
+  };
+
+  const server = attachServer ? http.createServer(handleRequest) : null;
+  if (server) {
+    server.on("upgrade", handleUpgrade);
+  }
 
   return {
     server,
     clients,
-    closeAllClients() {
+    handleRequest,
+    handleUpgrade,
+    closeAllClients(code = 1001, reason = "Daemon shutting down") {
       for (const client of clients) {
-        client.close(1001, "Daemon shutting down");
+        client.close(code, reason);
       }
       clients.clear();
+    },
+    notifyReloadingAndCloseAll({
+      reason = "Daemon reloaded",
+      retryAfterMs = 150,
+      generation = reloadGeneration,
+    } = {}) {
+      const notice = JSON.stringify({
+        type: "reloading",
+        reason,
+        retryAfterMs,
+        generation,
+      });
+      const snapshot = Array.from(clients);
+      clients.clear();
+      for (const client of snapshot) {
+        try {
+          if (!client.closed) {
+            client.sendText(notice);
+          }
+        } catch {
+          // Ignore send errors on closing socket.
+        }
+        try {
+          client.close(1012, reason, { flush: true });
+        } catch {
+          // Ignore close errors.
+        }
+      }
     },
   };
 }

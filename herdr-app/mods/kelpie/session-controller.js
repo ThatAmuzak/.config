@@ -15,6 +15,7 @@ import {
   SHARED_PANES_KEY,
   SHARED_PENDING_CLOSES_KEY,
 } from "./protocol.js";
+import { resetScrollWindowState } from "./scroll-window.js";
 import { applyEvent, applySnapshot } from "./timeline-state.js";
 
 const MAX_HISTORY = 100;
@@ -88,8 +89,26 @@ export class SessionController {
     v.mediaVersion += 1;
     this.scannedMediaRev = new WeakMap();
     this.scannedFileRev = new WeakMap();
-    v.visibleRowLimit = 120;
-    v.windowEnd = null;
+    if (v.scrollSyncTimer) {
+      try {
+        v.scrollSyncTimer.cancel?.();
+      } catch {
+        // Ignore completed timer.
+      }
+      v.scrollSyncTimer = null;
+    }
+    if (v.scrollBottomTimer) {
+      try {
+        v.scrollBottomTimer.cancel?.();
+      } catch {
+        // Ignore completed timer.
+      }
+      v.scrollBottomTimer = null;
+    }
+    v.pointerInScrollbar = false;
+    v.pointerInContent = false;
+    v.lastRenderedSentinelIndex = 0;
+    resetScrollWindowState(v.scrollWin, true);
     v.highlightedRowKey = null;
     v.autoFollow = true;
   }
@@ -149,16 +168,21 @@ export class SessionController {
 
       if (v.sessionId) {
         const sinceSeq = isReconnect && v.timeline.seq > 0 ? v.timeline.seq : null;
+        const deltaOnly = Boolean(isReconnect && sinceSeq !== null && v.timeline.items.length > 0);
         let snapshot = null;
         try {
           snapshot = await v.client.request(
             "subscribe",
-            { sessionId: v.sessionId, sinceSeq },
+            { sessionId: v.sessionId, sinceSeq, ...(deltaOnly ? { deltaOnly: true } : {}) },
             { cx: taskCx }
           );
         } catch (subErr) {
           if (v.closed || v.exiting) return;
           const msg = String(subErr?.message ?? subErr);
+          if (v.viewProps.fromRemote && msg.includes("Session not found:")) {
+            this.closePaneAfterExternalClose(taskCx);
+            return;
+          }
           if ((restoredFromShared || v.viewProps.fromFlip) && msg.includes("Session not found:")) {
             if (paneKey) v.registry.clearPersistedSessionRef(paneKey);
             v.sessionId = null;
@@ -314,6 +338,11 @@ export class SessionController {
     if (v.sessionId && event.sessionId && event.sessionId !== v.sessionId) return;
     const res = applyEvent(v.timeline, event);
     if (!res.changed) return;
+
+    if (event.type === "session_closed" && !v.exiting) {
+      this.closePaneAfterExternalClose(cx);
+      return;
+    }
 
     if (res.sessionReset) {
       this.resetViewCachesForSessionReset();
@@ -767,7 +796,10 @@ export class SessionController {
       return;
     }
 
-    const builtinMatch = attachments.length === 0 ? /^\/(tree|resume|clear|exit|quit|copy)$/i.exec(text) : null;
+    const builtinMatch =
+      attachments.length === 0
+        ? /^\/(tree|models|model|resume|new|clear|exit|quit|copy)$/i.exec(text)
+        : null;
     if (builtinMatch) {
       this.handleBuiltinCommand(builtinMatch[1], cx);
       return;
@@ -850,6 +882,12 @@ export class SessionController {
       v.pickers.openTreePicker(cx);
       return true;
     }
+    if (cmd === "models" || cmd === "model") {
+      v.composer.setValue("", 0, true);
+      v.picker = null;
+      v.pickers.openModelSwitchPicker(cx);
+      return true;
+    }
     if (cmd === "copy") {
       v.composer.setValue("", 0, true);
       v.picker = null;
@@ -864,7 +902,7 @@ export class SessionController {
       v.pickers.openResumePicker(cx);
       return true;
     }
-    if (cmd === "clear") {
+    if (cmd === "clear" || cmd === "new") {
       v.composer.setValue("", 0, true);
       v.picker = null;
       if (v.sessionId && v.client?.connected) {
@@ -873,7 +911,7 @@ export class SessionController {
           try {
             await v.client.request("new_session", { sessionId: sid }, { cx: taskCx });
           } catch (err) {
-            notify({ title: "Clear failed", body: String(err?.message ?? err), level: "error", timeout: 2500 });
+            notify({ title: "New chat failed", body: String(err?.message ?? err), level: "error", timeout: 2500 });
           }
           if (!v.closed) {
             v.input.focus();
@@ -896,6 +934,27 @@ export class SessionController {
       const termId = v.viewProps.terminalId || v.timeline.meta.terminalId || "";
       v.exiting = true;
 
+      // Mark the flip transition and clear pane/session refs BEFORE close_session
+      // so auto-agents does not mistake a local exit for an external close and kill the parked shell.
+      if (termId) {
+        v.registry.markFlipTransition(termId, "exit");
+        const pendingRaw = shared(SHARED_PENDING_CLOSES_KEY);
+        if (pendingRaw && typeof pendingRaw === "object" && termId in pendingRaw) {
+          const nextPending = { ...pendingRaw };
+          delete nextPending[termId];
+          setShared(SHARED_PENDING_CLOSES_KEY, nextPending);
+        }
+      }
+      if (paneKey) {
+        v.registry.clearPersistedSessionRef(paneKey);
+        const panesRaw = shared(SHARED_PANES_KEY);
+        if (panesRaw && typeof panesRaw === "object" && paneKey in panesRaw) {
+          const nextPanes = { ...panesRaw };
+          delete nextPanes[paneKey];
+          setShared(SHARED_PANES_KEY, nextPanes);
+        }
+      }
+
       cx.spawn(async (taskCx) => {
         try {
           if (sid) {
@@ -917,24 +976,6 @@ export class SessionController {
           }
 
           v.sessionId = null;
-          if (paneKey) {
-            v.registry.clearPersistedSessionRef(paneKey);
-            const panesRaw = shared(SHARED_PANES_KEY);
-            if (panesRaw && typeof panesRaw === "object" && paneKey in panesRaw) {
-              const nextPanes = { ...panesRaw };
-              delete nextPanes[paneKey];
-              setShared(SHARED_PANES_KEY, nextPanes);
-            }
-          }
-          if (termId) {
-            v.registry.clearFlipRecord(termId);
-            const pendingRaw = shared(SHARED_PENDING_CLOSES_KEY);
-            if (pendingRaw && typeof pendingRaw === "object" && termId in pendingRaw) {
-              const nextPending = { ...pendingRaw };
-              delete nextPending[termId];
-              setShared(SHARED_PENDING_CLOSES_KEY, nextPending);
-            }
-          }
 
           const termAlive = Boolean(termId && terminals().some((t) => t.address === termId && t.state === "live"));
           if (termAlive && paneKey) {
@@ -955,8 +996,10 @@ export class SessionController {
                 run("pane.close", { pane: paneKey });
                 run("pane.focus", { pane: shellPaneId });
               }
+              if (termId) v.registry.clearFlipRecord(termId);
               return;
             }
+            if (termId) v.registry.clearFlipRecord(termId);
             run("pane.close", { pane: paneKey });
             notify({
               title: "Session closed",
@@ -967,6 +1010,7 @@ export class SessionController {
             return;
           }
 
+          if (termId) v.registry.clearFlipRecord(termId);
           if (paneKey) {
             run("pane.close", { pane: paneKey });
             return;
@@ -985,6 +1029,56 @@ export class SessionController {
       return true;
     }
     return false;
+  }
+
+  closePaneAfterExternalClose(cx) {
+    const v = this.view;
+    if (v.exiting || v.exitInFlight) return;
+    v.exiting = true;
+    v.exitInFlight = true;
+    v.picker = null;
+    const paneKey = v.registry.resolvePaneKey();
+    const termId = v.viewProps.terminalId || v.timeline.meta.terminalId || "";
+    v.sessionId = null;
+
+    if (paneKey) {
+      v.registry.clearPersistedSessionRef(paneKey);
+      const panesRaw = shared(SHARED_PANES_KEY);
+      if (panesRaw && typeof panesRaw === "object" && paneKey in panesRaw) {
+        const nextPanes = { ...panesRaw };
+        delete nextPanes[paneKey];
+        setShared(SHARED_PANES_KEY, nextPanes);
+      }
+    }
+    if (termId) {
+      v.registry.clearFlipRecord(termId);
+      const pendingRaw = shared(SHARED_PENDING_CLOSES_KEY);
+      if (pendingRaw && typeof pendingRaw === "object" && termId in pendingRaw) {
+        const nextPending = { ...pendingRaw };
+        delete nextPending[termId];
+        setShared(SHARED_PENDING_CLOSES_KEY, nextPending);
+      }
+    }
+
+    if (paneKey) {
+      run("pane.close", { pane: paneKey });
+    }
+
+    const parkedTermAlive = Boolean(
+      termId &&
+        terminals().some((t) => t.address === termId && t.state === "live") &&
+        !panes().some((p) => p.terminal === termId && p.pane !== paneKey)
+    );
+    if (parkedTermAlive && cx?.spawn) {
+      cx.spawn(async () => {
+        try {
+          run("terminal.kill", { terminal: termId });
+          await exec("hc", ["rm", termId], { timeout: 3000 });
+        } catch {
+          // Best-effort cleanup for parked shell.
+        }
+      });
+    }
   }
 
   // Verified in-place shell flip sequence: pane.focus -> terminal.keep --place right -> verify pane -> pane.close.

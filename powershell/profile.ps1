@@ -99,5 +99,22 @@ function pi-raw {
         & $exe @args
     }
 }
-function agy { & $global:__herdr_flip_shim 'agy' @args }
-function pi  { & $global:__herdr_flip_shim 'pi' @args }
+function opencode-raw {
+    $exe = (Get-Command -Name 'opencode.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $exe) {
+        $cmd = (Get-Command -Name 'opencode.cmd' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        if ($cmd) {
+            $siblingExe = Join-Path (Split-Path -Parent $cmd) 'node_modules\@opencode\cli\bin\opencode.exe'
+            if ([System.IO.File]::Exists($siblingExe)) {
+                $exe = $siblingExe
+            } else {
+                $exe = $cmd
+            }
+        }
+    }
+    if (-not $exe) { $exe = 'opencode.cmd' }
+    & $exe @args
+}
+function agy      { & $global:__herdr_flip_shim 'agy' @args }
+function pi       { & $global:__herdr_flip_shim 'pi' @args }
+function opencode { & $global:__herdr_flip_shim 'opencode' @args }

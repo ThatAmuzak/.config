@@ -4,7 +4,12 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { attachJsonlLineReader } from "../jsonl.mjs";
 import { discoverStartupContext } from "../discovery.mjs";
-import { extractMediaFromContent, extractMediaFromPromptImages } from "../media.mjs";
+import {
+  extractMediaForToolRead,
+  extractMediaFromContent,
+  extractMediaFromPromptImages,
+  mergeMediaLists,
+} from "../media.mjs";
 import {
   computeCacheHitRate,
   computeContextPercent,
@@ -344,20 +349,6 @@ function extractContentMedia(content, mediaCtx = {}) {
   return extractMediaFromContent(content, mediaCtx);
 }
 
-function mergeMediaLists(prev = [], next = []) {
-  if (!Array.isArray(next) || next.length === 0) return Array.isArray(prev) ? prev : [];
-  const out = Array.isArray(prev) ? [...prev] : [];
-  const seen = new Set(out.map((m) => String(m?.previewPath || m?.path || "").toLowerCase()).filter(Boolean));
-  for (const item of next) {
-    if (!item) continue;
-    const key = String(item.previewPath || item.path || "").toLowerCase();
-    if (key && seen.has(key)) continue;
-    if (key) seen.add(key);
-    out.push(item);
-  }
-  return out;
-}
-
 function createReplayCollector(mediaCtx = {}) {
   const items = [];
   const toolsById = new Map();
@@ -459,22 +450,28 @@ function createReplayCollector(mediaCtx = {}) {
         flushAssistant();
         const toolCallId = stringField(u.toolCallId);
         if (!toolCallId) return;
+        const toolName = extractToolName(u);
         const args = extractToolArgs(u);
         const diffs = extractDiffs(u.content);
-        const media = extractContentMedia(u.content, mediaCtx);
+        const filePath = extractFilePath(u, args, diffs);
+        const isError = u.status === "failed";
+        const media = mergeMediaLists(
+          extractContentMedia(u.content, mediaCtx),
+          extractMediaForToolRead({ toolName, filePath, args, isError, mediaCtx })
+        );
         const item = {
           id: toolCallId,
           role: "tool",
           toolCallId,
-          toolName: extractToolName(u),
+          toolName,
           args,
-          status: u.status === "completed" ? "done" : u.status === "failed" ? "error" : "running",
+          status: u.status === "completed" ? "done" : isError ? "error" : "running",
           output: extractContentText(u.content) ?? extractRawOutputText(u.rawOutput) ?? "",
           diffs,
-          isError: u.status === "failed",
+          isError,
           exitCode: extractExitCode(u.rawOutput),
           durationMs: null,
-          filePath: extractFilePath(u, args, diffs),
+          filePath,
           ts: Date.now(),
         };
         if (media.length > 0) item.media = media;
@@ -507,10 +504,27 @@ function createReplayCollector(mediaCtx = {}) {
           toolsById.set(toolCallId, item);
           items.push(item);
         }
+        const extractedArgs = extractToolArgs(u);
+        if (Object.keys(extractedArgs).length > 0) {
+          item.args = extractedArgs;
+        }
+        const nextName = extractToolName(u, item.toolName);
+        if (nextName) item.toolName = nextName;
         const diffs = extractDiffs(u.content);
         if (diffs.length > 0) item.diffs = diffs;
-        const media = extractContentMedia(u.content, mediaCtx);
-        if (media.length > 0) item.media = mergeMediaLists(item.media, media);
+        const nextPath = extractFilePath(u, item.args, item.diffs);
+        if (nextPath) item.filePath = nextPath;
+        const isUpdateError = u.status === "failed";
+        const contentMedia = extractContentMedia(u.content, mediaCtx);
+        const readMedia = extractMediaForToolRead({
+          toolName: item.toolName,
+          filePath: item.filePath,
+          args: item.args,
+          isError: isUpdateError,
+          mediaCtx,
+        });
+        const mergedMedia = mergeMediaLists(item.media, mergeMediaLists(contentMedia, readMedia));
+        if (mergedMedia.length > 0) item.media = mergedMedia;
         const output = extractContentText(u.content) ?? extractRawOutputText(u.rawOutput);
         if (output !== undefined) item.output = output;
         const exitCode = extractExitCode(u.rawOutput);
@@ -1770,11 +1784,15 @@ export class AgyAcpAdapter {
         const toolCallId = stringField(update.toolCallId);
         if (!toolCallId) break;
         this.#flushAssistant(null);
+        const mediaCtx = this.#mediaCtx();
         const toolName = extractToolName(update);
         const args = extractToolArgs(update);
         const diffs = extractDiffs(update.content);
-        const media = extractContentMedia(update.content, this.#mediaCtx());
         const filePath = extractFilePath(update, args, diffs);
+        const media = mergeMediaLists(
+          extractContentMedia(update.content, mediaCtx),
+          extractMediaForToolRead({ toolName, filePath, args, isError: false, mediaCtx })
+        );
         this.toolMeta.set(toolCallId, {
           startMs: performance.now(),
           toolName,
@@ -1799,15 +1817,25 @@ export class AgyAcpAdapter {
       case "tool_call_update": {
         const toolCallId = stringField(update.toolCallId);
         if (!toolCallId) break;
+        const mediaCtx = this.#mediaCtx();
         const meta = this.toolMeta.get(toolCallId);
         const toolName = extractToolName(update, meta?.toolName ?? null);
         const extractedArgs = extractToolArgs(update);
         const args = Object.keys(extractedArgs).length > 0 ? extractedArgs : (meta?.args ?? {});
         const newDiffs = extractDiffs(update.content);
         const diffs = newDiffs.length > 0 ? newDiffs : (meta?.diffs ?? []);
-        const newMedia = extractContentMedia(update.content, this.#mediaCtx());
-        const media = mergeMediaLists(meta?.media, newMedia);
         const filePath = extractFilePath(update, args, diffs) ?? meta?.filePath ?? null;
+        const newMedia = mergeMediaLists(
+          extractContentMedia(update.content, mediaCtx),
+          extractMediaForToolRead({
+            toolName,
+            filePath,
+            args,
+            isError: update.status === "failed",
+            mediaCtx,
+          })
+        );
+        const media = mergeMediaLists(meta?.media, newMedia);
         const output = extractContentText(update.content) ?? extractRawOutputText(update.rawOutput);
         const exitCode = extractExitCode(update.rawOutput);
         const kindValue = stringField(update.kind) ?? meta?.kind ?? null;

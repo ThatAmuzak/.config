@@ -5,7 +5,12 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { attachJsonlLineReader } from "../jsonl.mjs";
 import { discoverStartupContext } from "../discovery.mjs";
-import { extractMediaFromContent, extractMediaFromPromptImages } from "../media.mjs";
+import {
+  extractMediaForToolRead,
+  extractMediaFromContent,
+  extractMediaFromPromptImages,
+  mergeMediaLists,
+} from "../media.mjs";
 import {
   computeCacheHitRate,
   computeContextPercent,
@@ -451,17 +456,21 @@ export function normalizeHistory(messages, mediaCtx = {}) {
       const toolName = msg.toolName || callMeta?.name || "tool";
       const args = callMeta?.args ?? {};
       const filePath = extractFilePath(toolName, args);
-      const media = extractMediaFromContent(msg.content, mediaCtx);
+      const isError = Boolean(msg.isError);
+      const media = mergeMediaLists(
+        extractMediaFromContent(msg.content, mediaCtx),
+        extractMediaForToolRead({ toolName, filePath, args, isError, mediaCtx })
+      );
       const toolItem = {
         id: toolCallId,
         role: "tool",
         toolCallId,
         toolName,
         args,
-        status: msg.isError ? "error" : "done",
+        status: isError ? "error" : "done",
         output: extractContentText(msg.content),
         diffs: extractDiffs(msg.details, filePath),
-        isError: Boolean(msg.isError),
+        isError,
         durationMs: Number.isFinite(msg.durationMs) ? Math.round(msg.durationMs) : null,
         filePath,
         ts,
@@ -1376,11 +1385,19 @@ export class PiRpcAdapter {
         const toolName = record.toolName || "tool";
         const args = record.args ?? {};
         const filePath = extractFilePath(toolName, args);
+        const media = extractMediaForToolRead({
+          toolName,
+          filePath,
+          args,
+          isError: false,
+          mediaCtx: this.#mediaCtx(),
+        });
         this.toolMeta.set(toolCallId, {
           startMs: performance.now(),
           toolName,
           args,
           filePath,
+          media,
         });
         this.onEvent({
           type: "tool_start",
@@ -1388,18 +1405,27 @@ export class PiRpcAdapter {
           toolName,
           args,
           filePath,
+          ...(media.length > 0 ? { media } : {}),
         });
         break;
       }
 
       case "tool_execution_update": {
         const toolCallId = record.toolCallId;
+        const mediaCtx = this.#mediaCtx();
         const meta = this.toolMeta.get(toolCallId);
         const toolName = record.toolName || meta?.toolName || "tool";
         const args = record.args ?? meta?.args;
         const filePath = meta?.filePath ?? extractFilePath(toolName, args);
         const partialOutput = extractContentText(record.partialResult?.content);
-        const media = extractMediaFromContent(record.partialResult?.content, this.#mediaCtx());
+        const media = mergeMediaLists(
+          meta?.media,
+          mergeMediaLists(
+            extractMediaFromContent(record.partialResult?.content, mediaCtx),
+            extractMediaForToolRead({ toolName, filePath, args, isError: false, mediaCtx })
+          )
+        );
+        if (meta) meta.media = media;
         const diffs = extractDiffs(record.partialResult?.details, filePath);
         this.onEvent({
           type: "tool_update",
@@ -1416,20 +1442,27 @@ export class PiRpcAdapter {
 
       case "tool_execution_end": {
         const toolCallId = record.toolCallId;
+        const mediaCtx = this.#mediaCtx();
         const meta = this.toolMeta.get(toolCallId);
         this.toolMeta.delete(toolCallId);
         const toolName = record.toolName || meta?.toolName || "tool";
         const args = meta?.args;
         const filePath = meta?.filePath ?? extractFilePath(toolName, args);
         const output = extractContentText(record.result?.content);
-        const media = extractMediaFromContent(record.result?.content, this.#mediaCtx());
+        const isError = Boolean(record.isError);
+        const media = mergeMediaLists(
+          meta?.media,
+          mergeMediaLists(
+            extractMediaFromContent(record.result?.content, mediaCtx),
+            extractMediaForToolRead({ toolName, filePath, args, isError, mediaCtx })
+          )
+        );
         const diffs = extractDiffs(record.result?.details, filePath);
         const durationMs = Number.isFinite(record.durationMs)
           ? Math.round(record.durationMs)
           : meta
             ? Math.round(performance.now() - meta.startMs)
             : null;
-        const isError = Boolean(record.isError);
 
         if (!isError && FILE_MUTATION_TOOLS.has(toolName) && filePath && this.onFileEdited) {
           this.onFileEdited({ path: filePath, cwd: this.cwd });

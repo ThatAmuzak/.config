@@ -13,6 +13,8 @@ import {
   formatToolPath,
   getMediaExtBadge,
   getMediaKind,
+  harnessAccentColor,
+  harnessDisplayName,
   harnessIconPath,
   isEditTool,
   isMediaFilePath,
@@ -339,18 +341,18 @@ test("stripLineCol handles hash and colon line ranges", () => {
   assert.deepEqual(stripLineCol("src/app.js:15:4-25"), { path: "src/app.js", line: 15, column: 4 });
 });
 
-test("media helpers classify raster images, videos, audio, and exclude svg from inline preview", () => {
+test("media helpers classify images (including svg), videos, and audio", () => {
   assert.equal(getMediaKind("C:/tmp/photo.PNG"), "image");
   assert.equal(getMediaKind("C:/tmp/pic.jpeg"), "image");
   assert.equal(getMediaKind("C:/tmp/anim.webp"), "image");
+  assert.equal(getMediaKind("C:/tmp/icon.svg"), "image");
   assert.equal(getMediaKind("C:/tmp/clip.mp4"), "video");
   assert.equal(getMediaKind("C:/tmp/demo.webm"), "video");
   assert.equal(getMediaKind("C:/tmp/movie.mkv"), "video");
   assert.equal(getMediaKind("C:/tmp/song.mp3"), "audio");
   assert.equal(getMediaKind("C:/tmp/voice.opus"), "audio");
   assert.equal(getMediaKind("C:/tmp/track.flac"), "audio");
-  assert.equal(getMediaKind("C:/tmp/icon.svg"), null);
-  assert.equal(getMediaKind("image/svg+xml"), null);
+  assert.equal(getMediaKind("image/svg+xml"), "image");
   assert.equal(getMediaKind("image/png"), "image");
   assert.equal(getMediaKind("video/mp4"), "video");
   assert.equal(getMediaKind("audio/mpeg"), "audio");
@@ -361,6 +363,8 @@ test("media helpers classify raster images, videos, audio, and exclude svg from 
   assert.equal(formatBytes(3.4 * 1024 * 1024), "3.4 MB");
 
   assert.equal(getMediaExtBadge("C:/tmp/photo.jpeg"), "JPG");
+  assert.equal(getMediaExtBadge("C:/tmp/icon.svg"), "SVG");
+  assert.equal(getMediaExtBadge("", "image/svg+xml"), "SVG");
   assert.equal(getMediaExtBadge("C:/tmp/clip.mp4"), "MP4");
   assert.equal(getMediaExtBadge("", "audio/opus"), "OPUS");
 
@@ -374,7 +378,7 @@ test("media helpers classify raster images, videos, audio, and exclude svg from 
   assert.deepEqual(unknown, { width: 280, height: 180 });
 });
 
-test("extractMediaPaths and collectUnresolvedMediaPaths handle markdown, code spans, quoted paths, and skip svg/code fences", () => {
+test("extractMediaPaths and collectUnresolvedMediaPaths handle markdown, code spans, quoted paths, svg, and skip code fences", () => {
   const text = [
     "Look at ![shot](file:///C:/tmp/shot.png)",
     "and `C:/tmp/My Video.mp4`",
@@ -387,6 +391,7 @@ test("extractMediaPaths and collectUnresolvedMediaPaths handle markdown, code sp
     "C:/tmp/shot.png",
     "C:/tmp/My Video.mp4",
     "C:/tmp/voice note.wav",
+    "C:/tmp/logo.svg",
   ]);
 
   const items = [
@@ -401,6 +406,7 @@ test("extractMediaPaths and collectUnresolvedMediaPaths handle markdown, code sp
       ],
     },
     { id: "t1", role: "tool", toolName: "read", filePath: "C:/tmp/c.mp3", output: "saved C:/tmp/d.webp" },
+    { id: "t2", role: "tool", toolName: "read", filePath: "C:/tmp/icon.svg", output: "" },
   ];
   const cached = new Map([["c:/tmp/missing.png", null]]);
   const unresolved = collectUnresolvedMediaPaths(items, "C:/repo", "", cached);
@@ -408,6 +414,7 @@ test("extractMediaPaths and collectUnresolvedMediaPaths handle markdown, code sp
     "C:/tmp/b.mp4",
     "C:/tmp/no-preview.png",
     "C:/tmp/c.mp3",
+    "C:/tmp/icon.svg",
   ]);
 });
 
@@ -605,10 +612,21 @@ test("buildGitStatusTokens emits Starship symbols and uses light-theme fallback 
   assert.equal(untracked.color, "#8a5a00");
 });
 
-test("harnessIconPath resolves kelpie asset paths and cot-hdr streaming gates on sessionStreaming", () => {
-  assert.equal(harnessIconPath("pi"), "mods/kelpie/assets/pi.svg");
-  assert.equal(harnessIconPath("AGY"), "mods/kelpie/assets/agy.svg");
-  assert.equal(harnessIconPath("other"), null);
+test("harness helpers resolve kelpie asset path, display names, accent colors, and cot-hdr streaming gates on sessionStreaming", () => {
+  assert.equal(harnessIconPath("pi"), "mods/kelpie/assets/kelpie.png");
+  assert.equal(harnessIconPath("AGY"), "mods/kelpie/assets/kelpie.png");
+  assert.equal(harnessIconPath("opencode"), "mods/kelpie/assets/kelpie.png");
+  assert.equal(harnessIconPath("other"), "mods/kelpie/assets/kelpie.png");
+
+  assert.equal(harnessDisplayName("pi"), "Kelpie-Pi");
+  assert.equal(harnessDisplayName("agy"), "Kelpie-Agy");
+  assert.equal(harnessDisplayName("opencode"), "Kelpie-OpenCode");
+  assert.equal(harnessDisplayName("other"), "Kelpie");
+
+  const darkTheme = tokyoNightTheme({}, true);
+  assert.equal(harnessAccentColor("opencode", darkTheme), darkTheme.teal);
+  assert.equal(harnessAccentColor("opencode", { ansi2: "#1b5e20" }), "#1b5e20");
+  assert.equal(harnessAccentColor("opencode", {}), "#73daca");
 
   const unfinished = [
     {
@@ -758,6 +776,35 @@ test("inline image previews render only for user-sent attachments, read tool ima
   const posCards = posRows.filter((r) => r.kind === "media-card");
   assert.equal(posCards.length, 3);
   assert.ok(posCards.every((c) => c.mediaKind === "image" && c.previewPath === "data/agent-daemon/media-cache/foo.png"));
+
+  const svgMeta = new Map([
+    [
+      "c:/tmp/diagram.svg",
+      {
+        kind: "image",
+        path: "C:/tmp/diagram.svg",
+        previewPath: "data/agent-daemon/media-cache/diagram.svg",
+        mimeType: "image/svg+xml",
+        name: "diagram.svg",
+        sizeBytes: 4096,
+        width: 800,
+        height: 400,
+        exists: true,
+      },
+    ],
+  ]);
+  const svgRows = buildFlatRows(
+    [{ id: "rd-svg", role: "tool", toolCallId: "rd-svg", toolName: "read", status: "done", filePath: "C:/tmp/diagram.svg", output: "" }],
+    { cwd: "C:/repo", widthPx: 760, mediaMeta: svgMeta }
+  );
+  const svgCard = svgRows.find((r) => r.kind === "media-card");
+  assert.ok(svgCard);
+  assert.equal(svgCard.mediaKind, "image");
+  assert.equal(svgCard.extBadge, "SVG");
+  assert.equal(svgCard.previewPath, "data/agent-daemon/media-cache/diagram.svg");
+  assert.equal(svgCard.dimsText, "800×400");
+  assert.equal(svgCard.imgW, 380);
+  assert.equal(svgCard.imgH, 190);
 });
 
 test("pi-rpc skill invocation matches expanded <skill> block without duplicating", () => {

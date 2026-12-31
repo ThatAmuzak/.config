@@ -571,7 +571,13 @@ function renderPickerRow(picker, item, absoluteIdx, selected, t, opts) {
     const displayName = item.name && item.name !== item.id ? item.name : "";
     const ctxText = formatContextWindowShort(item.contextWindow);
     const isActive = picker.kind === "model-switch" && activeModelRef && ref === activeModelRef;
-    const harnessColor = item.harness === "agy" ? t.ansi5 : t.ansi4;
+    const itemHarness = String(item.harness || "").trim().toLowerCase();
+    const harnessColor =
+      itemHarness === "agy"
+        ? t.ansi5
+        : itemHarness === "opencode"
+          ? t.teal || t.ansi2
+          : t.ansi4;
     return rowBase
       .child(
         div()

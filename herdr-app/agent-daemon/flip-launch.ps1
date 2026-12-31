@@ -10,6 +10,23 @@ function Invoke-RawBinary([string]$target, [object[]]$passArgs) {
         & $exe @passArgs
         exit $LASTEXITCODE
     }
+    if ($target -eq 'opencode') {
+        $exe = (Get-Command -Name 'opencode.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        if (-not $exe) {
+            $cmd = (Get-Command -Name 'opencode.cmd' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+            if ($cmd) {
+                $siblingExe = Join-Path (Split-Path -Parent $cmd) 'node_modules\@opencode\cli\bin\opencode.exe'
+                if ([System.IO.File]::Exists($siblingExe)) {
+                    $exe = $siblingExe
+                } else {
+                    $exe = $cmd
+                }
+            }
+        }
+        if (-not $exe) { $exe = 'opencode.cmd' }
+        & $exe @passArgs
+        exit $LASTEXITCODE
+    }
     $launcher = Join-Path $env:USERPROFILE '.config\pi\bin\pi-launcher.js'
     if ([System.IO.File]::Exists($launcher)) {
         & node $launcher @passArgs
@@ -39,7 +56,7 @@ function Invoke-HerdrApp([string[]]$cmdArgs) {
     }
 }
 
-if ($harness -ne 'agy' -and $harness -ne 'pi') {
+if ($harness -ne 'agy' -and $harness -ne 'pi' -and $harness -ne 'opencode') {
     Write-Error "Unsupported harness: $harness"
     exit 1
 }
@@ -110,16 +127,31 @@ foreach ($f in @(
 )) {
     [void]$passthroughFlags.Add($f)
 }
+if ($harness -eq 'opencode') {
+    foreach ($f in @(
+        '--standalone', '--server', '--wizard', '--completions', '--log-level', '--print-logs'
+    )) {
+        [void]$passthroughFlags.Add($f)
+    }
+}
 
 $passthroughSubcommands = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$subList = @(
-    'acp', 'help', 'version', 'conversations', 'models', 'server',
-    'update', 'login', 'logout', 'mcp', 'plugin', 'plugins', 'usage'
-)
-if ($harness -eq 'agy') {
-    $subList += @('agent', 'agents', 'agentview', 'changelog', 'install', 'mic-serve', 'remote-control')
+if ($harness -eq 'opencode') {
+    $subList = @(
+        'acp', 'api', 'auth', 'debug', 'machine', 'mcp', 'mini', 'models', 'pair',
+        'plugin', 'reload', 'run', 'serve', 'service', 'session', 'stats',
+        'uninstall', 'update', 'upgrade', 'help', 'version'
+    )
 } else {
-    $subList += @('install', 'remove', 'uninstall', 'list', 'config', 'auth')
+    $subList = @(
+        'acp', 'help', 'version', 'conversations', 'models', 'server',
+        'update', 'login', 'logout', 'mcp', 'plugin', 'plugins', 'usage'
+    )
+    if ($harness -eq 'agy') {
+        $subList += @('agent', 'agents', 'agentview', 'changelog', 'install', 'mic-serve', 'remote-control')
+    } else {
+        $subList += @('install', 'remove', 'uninstall', 'list', 'config', 'auth')
+    }
 }
 foreach ($s in $subList) { [void]$passthroughSubcommands.Add($s) }
 
@@ -163,6 +195,22 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
             if ($passthroughSubcommands.Contains($arg)) {
                 Invoke-RawBinary $harness $rawArgs
             }
+            if ($harness -eq 'opencode' -and -not [string]::IsNullOrWhiteSpace($arg)) {
+                $isDir = $false
+                $resolvedDir = $null
+                try {
+                    if (Test-Path -LiteralPath $arg -PathType Container) {
+                        $resolvedDir = (Resolve-Path -LiteralPath $arg).ProviderPath
+                        $isDir = $true
+                    }
+                } catch {
+                    $isDir = $false
+                }
+                if ($isDir -and -not [string]::IsNullOrWhiteSpace($resolvedDir)) {
+                    $sessionProps['cwd'] = $resolvedDir
+                    continue
+                }
+            }
         }
         $promptParts.Add($arg)
         continue
@@ -172,7 +220,7 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
         { $_ -eq '-c' -or $_ -eq '--continue' } {
             $sessionProps['continue'] = $true
         }
-        { $_ -eq '-r' -or $_ -eq '--resume' -or $_ -eq '--conversation' -or $_ -eq '--session' } {
+        { $_ -eq '-r' -or $_ -eq '--resume' -or $_ -eq '--conversation' -or $_ -eq '--session' -or ($harness -eq 'opencode' -and $_ -eq '-s') } {
             $val = $null
             if ($hasInlineVal) {
                 $val = $inlineVal
@@ -182,14 +230,14 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
             }
             if (-not [string]::IsNullOrWhiteSpace($val)) {
                 $sessionProps['resume'] = $val
-                if ($harness -eq 'agy') { $sessionProps['conversationId'] = $val } else { $sessionProps['sessionPath'] = $val }
+                if ($harness -eq 'agy' -or $harness -eq 'opencode') { $sessionProps['conversationId'] = $val } else { $sessionProps['sessionPath'] = $val }
             } elseif ($flagName -eq '-r' -or $flagName -eq '--resume') {
                 $sessionProps['openResumePicker'] = $true
             } else {
                 Invoke-RawBinary $harness $rawArgs
             }
         }
-        '--model' {
+        { $_ -eq '--model' -or ($harness -eq 'opencode' -and $_ -eq '-m') } {
             $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
             if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
             $sessionProps['model'] = $val
@@ -202,7 +250,7 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
         { $_ -eq '--effort' -or $_ -eq '--thinking' } {
             $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
             if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
-            if ($harness -eq 'agy') { $sessionProps['effort'] = $val } else { $sessionProps['thinkingLevel'] = $val }
+            if ($harness -eq 'agy' -or $harness -eq 'opencode') { $sessionProps['effort'] = $val } else { $sessionProps['thinkingLevel'] = $val }
         }
         { $_ -eq '-i' -or $_ -eq '--prompt-interactive' } {
             $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
@@ -214,7 +262,7 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
             if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
             $sessionProps['name'] = $val
         }
-        '--dangerously-skip-permissions' {
+        { $_ -eq '--dangerously-skip-permissions' -or ($harness -eq 'opencode' -and $_ -eq '--auto') } {
             $sessionProps['skipPermissions'] = $true
         }
         '--ask-permissions' {

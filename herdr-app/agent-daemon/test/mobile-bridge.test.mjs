@@ -771,8 +771,8 @@ test("True Delta Reconnect returns delta without timeline on hit and falls back 
   assert.ok(Array.isArray(fullSnap.timeline));
   assert.equal(fullSnap.events.length, 1);
 
-  // Overflow MAX_EVENT_LOG (2000) -> old sinceSeq falls back to mode: "full"
-  for (let i = 0; i < 2050; i++) {
+  // Overflow MAX_EVENT_LOG (6000) -> old sinceSeq falls back to mode: "full"
+  for (let i = 0; i < 6050; i++) {
     tl.apply({ type: "notice", message: `n${i}` });
   }
   const overflowSnap = tl.getSnapshot(seqAfter2, { deltaOnly: true });
@@ -915,6 +915,27 @@ test("Authenticated Media Streaming GET /media/:key supports cached files, non-c
       },
     });
     assert.equal(res416.status, 416);
+
+    // 2b. Cached SVG image served with image/svg+xml and sandbox CSP header
+    const svgXml = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 32"><rect width="64" height="32"/></svg>';
+    const cachedSvg = persistBase64Media({
+      data: Buffer.from(svgXml, "utf8").toString("base64"),
+      mimeType: "image/svg+xml",
+      name: "diagram.svg",
+      cacheDir,
+      appHome: dir,
+    });
+    assert.ok(cachedSvg && cachedSvg.mediaUrl.startsWith("/media/") && cachedSvg.mediaUrl.endsWith(".svg"));
+    const resSvg = await fetch(`${daemon.state.httpUrl}${cachedSvg.mediaUrl}`, {
+      headers: { Authorization: `Bearer ${daemon.state.token}` },
+    });
+    assert.equal(resSvg.status, 200);
+    assert.equal(resSvg.headers.get("content-type"), "image/svg+xml");
+    assert.equal(
+      resSvg.headers.get("content-security-policy"),
+      "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+    );
+    assert.equal(await resSvg.text(), svgXml);
 
     // 3. Traversal attacks blocked with 403
     const authHdr = `Authorization: Bearer ${daemon.state.token}`;

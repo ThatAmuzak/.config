@@ -87,6 +87,82 @@ export function createWsMessageHandler({ config, registry, isWsAuthStillValid, c
           reply({ ok: true, data: { spaces: await listHerdrSpaces(config) } });
           return;
 
+        case "sync_init": {
+          if (!ws.mobileSync) {
+            reply({ ok: false, error: "sync_init requires mobile v2 connection" });
+            return;
+          }
+          reply({
+            ok: true,
+            data: ws.mobileSync.syncInit({
+              mode: msg.mode,
+              focused: msg.focused,
+              tail: msg.tail,
+              syncLimit: msg.syncLimit,
+              cursors: msg.cursors,
+            }),
+          });
+          return;
+        }
+
+        case "sync_mode": {
+          if (!ws.mobileSync) {
+            reply({ ok: false, error: "sync_mode requires mobile v2 connection" });
+            return;
+          }
+          reply({
+            ok: true,
+            data: ws.mobileSync.setSyncMode({
+              mode: msg.mode,
+              focused: msg.focused,
+            }),
+          });
+          return;
+        }
+
+        case "hydrate_item": {
+          const entry = registry.getSession(msg.sessionId);
+          if (!entry) {
+            reply({ ok: false, error: `Session not found: ${msg.sessionId}` });
+            return;
+          }
+          entry.coalescer.flush();
+          const detail = entry.timeline.getItemDetail(msg.itemId, msg.kind || "all");
+          if (!detail) {
+            reply({ ok: false, error: `Item not found: ${msg.itemId}` });
+            return;
+          }
+          reply({ ok: true, data: detail });
+          return;
+        }
+
+        case "load_older": {
+          const entry = registry.getSession(msg.sessionId);
+          if (!entry) {
+            reply({ ok: false, error: `Session not found: ${msg.sessionId}` });
+            return;
+          }
+          entry.coalescer.flush();
+          const page = entry.timeline.getTimelinePage(
+            msg.beforeItemId,
+            Number.isInteger(msg.limit) ? msg.limit : 35,
+            { mobile: true }
+          );
+          reply({ ok: true, data: page });
+          return;
+        }
+
+        case "get_session_meta": {
+          const entry = registry.getSession(msg.sessionId);
+          if (!entry) {
+            reply({ ok: false, error: `Session not found: ${msg.sessionId}` });
+            return;
+          }
+          entry.coalescer.flush();
+          reply({ ok: true, data: entry.timeline.getSessionMeta() });
+          return;
+        }
+
         case "subscribe_lobby":
           reply({ ok: true, data: registry.subscribeLobby(ws) });
           return;
@@ -139,7 +215,32 @@ export function createWsMessageHandler({ config, registry, isWsAuthStillValid, c
           const session = await registry.createSession(safeOptions, {
             origin: ws.authScope,
           });
-          if (msg.subscribe !== false) {
+          if (ws.isMobileV2 && ws.mobileSync) {
+            if (msg.subscribe !== false) {
+              ws.mobileSync.trackedSessions.add(session.id);
+              const entry = registry.getSession(session.id);
+              const tail = entry?.timeline?.getTimelineTail(30, { mobile: true }) ?? {
+                items: [],
+                hasOlder: false,
+                oldestId: null,
+                total: 0,
+              };
+              reply({
+                ok: true,
+                data: {
+                  session,
+                  snapshot: {
+                    mode: "full",
+                    session,
+                    timeline: tail.items,
+                    seq: session.seq ?? 0,
+                  },
+                },
+              });
+            } else {
+              reply({ ok: true, data: { session } });
+            }
+          } else if (msg.subscribe !== false) {
             const snapshot = registry.subscribe(session.id, ws);
             reply({ ok: true, data: { session, snapshot } });
           } else {
@@ -182,6 +283,18 @@ export function createWsMessageHandler({ config, registry, isWsAuthStillValid, c
         case "close_session": {
           const closed = await registry.closeSession(msg.sessionId);
           reply({ ok: true, data: { closed, sessionId: msg.sessionId } });
+          return;
+        }
+
+        case "resolve_request": {
+          const data = await registry.runAction(msg.sessionId, "respond_request", msg);
+          reply({ ok: true, data });
+          return;
+        }
+
+        case "rename_session": {
+          const data = await registry.runAction(msg.sessionId, "set_session_name", msg);
+          reply({ ok: true, data });
           return;
         }
 

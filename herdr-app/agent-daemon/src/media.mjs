@@ -13,6 +13,13 @@ const IMAGE_MIME_BY_EXT = Object.freeze({
   ".webp": "image/webp",
   ".gif": "image/gif",
   ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+  ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
 });
 
 const VIDEO_MIME_BY_EXT = Object.freeze({
@@ -41,6 +48,13 @@ const MIME_TO_EXT = Object.freeze({
   "image/webp": ".webp",
   "image/gif": ".gif",
   "image/bmp": ".bmp",
+  "image/svg+xml": ".svg",
+  "image/heic": ".heic",
+  "image/heif": ".heif",
+  "image/avif": ".avif",
+  "image/x-icon": ".ico",
+  "image/vnd.microsoft.icon": ".ico",
+  "image/tiff": ".tiff",
   "video/mp4": ".mp4",
   "video/webm": ".webm",
   "video/quicktime": ".mov",
@@ -268,13 +282,11 @@ function cleanMime(mimeType) {
 
 export function inferMediaKind(mimeType, filePath = "") {
   const mime = cleanMime(mimeType);
-  if (mime === "image/svg+xml") return null;
   if (mime.startsWith("image/")) return "image";
   if (mime.startsWith("video/")) return "video";
   if (mime.startsWith("audio/")) return "audio";
 
   const ext = path.extname(String(filePath || "").split(/[?#]/)[0]).toLowerCase();
-  if (ext === ".svg") return null;
   if (IMAGE_MIME_BY_EXT[ext]) return "image";
   if (VIDEO_MIME_BY_EXT[ext]) return "video";
   if (AUDIO_MIME_BY_EXT[ext]) return "audio";
@@ -414,6 +426,84 @@ export function probeImageDimensions(buf) {
     }
   }
 
+  // SVG: header-only scan of the first 4096 bytes for <svg ...> width/height/viewBox
+  const svgDims = probeSvgDimensions(buf);
+  if (svgDims.width !== null && svgDims.height !== null) {
+    return svgDims;
+  }
+
+  return { width: null, height: null };
+}
+
+function parseSvgLength(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.endsWith("%")) return null;
+  const match = /^([+]?(?:\d+(?:\.\d+)?|\.\d+))\s*(?:px)?$/i.exec(trimmed);
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function readSvgAttr(attrs, name) {
+  const re = new RegExp(`(?:^|[\\s/])${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i");
+  const match = re.exec(attrs);
+  if (!match) return null;
+  return match[1] !== undefined ? match[1] : match[2];
+}
+
+function probeSvgDimensions(buf) {
+  const head = buf
+    .subarray(0, Math.min(buf.length, 4096))
+    .toString("utf8")
+    .replace(/<!--[\s\S]*?-->/g, " ");
+  const svgTag = /<svg\b([^>]*)>/i.exec(head);
+  if (!svgTag) return { width: null, height: null };
+
+  const attrs = svgTag[1] || "";
+  let width = parseSvgLength(readSvgAttr(attrs, "width"));
+  let height = parseSvgLength(readSvgAttr(attrs, "height"));
+
+  let vbWidth = null;
+  let vbHeight = null;
+  const rawViewBox = readSvgAttr(attrs, "viewBox");
+  if (rawViewBox) {
+    const parts = rawViewBox
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number);
+    if (
+      parts.length === 4 &&
+      parts.every((n) => Number.isFinite(n)) &&
+      parts[2] > 0 &&
+      parts[3] > 0
+    ) {
+      vbWidth = parts[2];
+      vbHeight = parts[3];
+    }
+  }
+
+  if (width !== null && height === null && vbWidth && vbHeight) {
+    height = (width * vbHeight) / vbWidth;
+  } else if (height !== null && width === null && vbWidth && vbHeight) {
+    width = (height * vbWidth) / vbHeight;
+  } else if (width === null && height === null && vbWidth && vbHeight) {
+    width = vbWidth;
+    height = vbHeight;
+  }
+
+  if (
+    width !== null &&
+    height !== null &&
+    Number.isFinite(width) &&
+    Number.isFinite(height) &&
+    width > 0 &&
+    height > 0
+  ) {
+    const rw = Math.round(width);
+    const rh = Math.round(height);
+    if (rw > 0 && rh > 0) return { width: rw, height: rh };
+  }
   return { width: null, height: null };
 }
 
@@ -748,4 +838,76 @@ export function extractMediaFromPromptImages(images, mediaCtx = {}) {
     out.push(item);
   }
   return out;
+}
+
+const ACTIVE_READ_TOOLS = new Set([
+  "read",
+  "read_file",
+  "view_file",
+  "read_media",
+  "read_image",
+  "view_image",
+  "open_file",
+]);
+
+const TOOL_FILE_ARG_KEYS = [
+  "path",
+  "Path",
+  "file_path",
+  "filePath",
+  "FilePath",
+  "AbsolutePath",
+  "absolute_path",
+  "TargetFile",
+  "target_file",
+  "file",
+  "uri",
+];
+
+export function isActiveReadTool(toolName) {
+  return ACTIVE_READ_TOOLS.has(String(toolName || "").trim().toLowerCase());
+}
+
+export function mergeMediaLists(prev = [], next = []) {
+  if (!Array.isArray(next) || next.length === 0) return Array.isArray(prev) ? prev : [];
+  const out = Array.isArray(prev) ? [...prev] : [];
+  const seen = new Set(
+    out.map((m) => String(m?.previewPath || m?.path || "").toLowerCase()).filter(Boolean)
+  );
+  for (const item of next) {
+    if (!item) continue;
+    const key = String(item.previewPath || item.path || "").toLowerCase();
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+export function extractMediaForToolRead({
+  toolName,
+  filePath = null,
+  args = null,
+  isError = false,
+  mediaCtx = {},
+} = {}) {
+  if (isError || !isActiveReadTool(toolName)) return [];
+  let candidate = typeof filePath === "string" && filePath.trim() ? filePath.trim() : "";
+  if (!candidate && args && typeof args === "object" && !Array.isArray(args)) {
+    for (const key of TOOL_FILE_ARG_KEYS) {
+      if (typeof args[key] === "string" && args[key].trim()) {
+        candidate = args[key].trim();
+        break;
+      }
+    }
+  }
+  if (!candidate) return [];
+  if (!inferMediaKind("", decodeFileUrl(candidate))) return [];
+  const item = resolveLocalMediaFile({
+    filePath: candidate,
+    cwd: mediaCtx?.cwd || "",
+    cacheDir: mediaCtx?.cacheDir || null,
+    appHome: mediaCtx?.appHome || null,
+  });
+  return item ? [item] : [];
 }

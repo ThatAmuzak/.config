@@ -21,23 +21,23 @@ export async function resolveConversationsPayload({
   limit = 50,
 }) {
   const activeEntry = sessionId ? registry.getSession(sessionId) : null;
-  const resolvedHarness = String(harness || activeEntry?.harness || "pi").trim();
+  const resolvedHarness = String(harness || activeEntry?.harness || "pi").trim().toLowerCase();
   const resolvedCwd =
     typeof cwd === "string" && cwd.trim() ? cwd.trim() : activeEntry?.cwd || "";
   const clampedLimit = clampConversationLimit(limit);
   let conversations = [];
-  if (resolvedHarness === "agy") {
+  if (resolvedHarness === "agy" || resolvedHarness === "opencode") {
     const target =
-      activeEntry?.harness === "agy"
+      activeEntry?.harness === resolvedHarness
         ? activeEntry
-        : Array.from(registry.sessions.values()).find((e) => e.harness === "agy");
+        : Array.from(registry.sessions.values()).find((e) => e.harness === resolvedHarness);
     if (target && typeof target.adapter.listConversations === "function") {
       conversations = await target.adapter.listConversations(
         resolvedCwd || target.cwd,
         clampedLimit
       );
     }
-  } else {
+  } else if (resolvedHarness === "pi") {
     conversations = listPiConversations({
       piDir: config.piDir,
       cwd: resolvedCwd,

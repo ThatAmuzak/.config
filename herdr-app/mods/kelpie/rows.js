@@ -691,7 +691,10 @@ const ROW_RENDERERS = {
       delivery === "steer" ? t.ansi3 : delivery === "followUp" ? t.ansi6 : t.ansi4 || t.accent;
     const userBg =
       delivery === "steer" ? t.ansi3 + "14" : delivery === "followUp" ? t.ansi6 + "14" : t.surface;
-    return div()
+    return ctx.attachRowSize(
+      row.key,
+      div()
+      .id(`sz-${row.key}`)
       .w_full()
       .min_w(0)
       .pl(16)
@@ -737,7 +740,8 @@ const ROW_RENDERERS = {
               .text_color(t.foreground)
               .child(selectablePlainText(`${row.key}:u`, row.item?.text || "", ctx.onSelectionChange, row))
           )
-      );
+      )
+    );
   },
 
   "skill-hdr": (row, t, ctx) => {
@@ -853,7 +857,10 @@ const ROW_RENDERERS = {
 
   "cot-line": (row, t, ctx) => {
     const cotColor = t.purple || t.ansi5 || t.accent;
-    return div()
+    return ctx.attachRowSize(
+      row.key,
+      div()
+      .id(`sz-${row.key}`)
       .w_full()
       .min_w(0)
       .pl(16)
@@ -874,7 +881,8 @@ const ROW_RENDERERS = {
           .text_size(ctx.fontSize - 1)
           .text_color(t.dim)
           .child(selectablePlainText(`${row.key}:c`, row.text || " ", ctx.onSelectionChange, row))
-      );
+      )
+    );
   },
 
   md: (row, t, ctx) => {
@@ -889,7 +897,10 @@ const ROW_RENDERERS = {
     if (ctx.onLinkClick) {
       tv = tv.on_link_click(ctx.onLinkClick);
     }
-    return div()
+    return ctx.attachRowSize(
+      row.key,
+      div()
+      .id(`sz-${row.key}`)
       .w_full()
       .min_w(0)
       .pl(16)
@@ -898,7 +909,8 @@ const ROW_RENDERERS = {
       .font_family(ctx.monoFamily)
       .text_size(ctx.fontSize)
       .text_color(t.foreground)
-      .child(tv);
+      .child(tv)
+    );
   },
 
   "code-hdr": (row, t, ctx) =>
@@ -957,7 +969,10 @@ const ROW_RENDERERS = {
     ),
 
   "code-line": (row, t, ctx) =>
-    div()
+    ctx.attachRowSize(
+      row.key,
+      div()
+      .id(`sz-${row.key}`)
       .w_full()
       .min_w(0)
       .pl(16)
@@ -981,11 +996,14 @@ const ROW_RENDERERS = {
               ? div().w_full().min_w(0).child(row.text || " ")
               : selectablePlainText(`${row.key}:cl`, row.text || " ", ctx.onSelectionChange, row)
           )
-      ),
+      )
+    ),
 
   "tool-hdr": (row, t, ctx) => {
     const tone = statusTone(row.status, t);
-    return ctx.attachRowClick(
+    return ctx.attachRowSize(
+      row.key,
+      ctx.attachRowClick(
       row.key,
       div()
         .id(`row-${row.key}`)
@@ -1076,6 +1094,7 @@ const ROW_RENDERERS = {
               el.child(div().flex_none().pt(1).text_size(10.5).text_color(t.dim).child(row.durationText))
             )
         )
+      )
     );
   },
 
@@ -1134,7 +1153,10 @@ const ROW_RENDERERS = {
     const rowBg = isAdd ? t.ansi2 + "1f" : isDel ? t.ansi1 + "22" : isHunk ? t.surface : tone.bg;
     const textColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : isHunk ? t.ansi6 || t.accent : t.muted;
     const marker = isAdd ? "+" : isDel ? "-" : " ";
-    return div()
+    return ctx.attachRowSize(
+      row.key,
+      div()
+      .id(`sz-${row.key}`)
       .w_full()
       .min_w(0)
       .pl(16)
@@ -1162,12 +1184,16 @@ const ROW_RENDERERS = {
               .text_color(isHunk ? t.ansi6 || t.accent : isAdd || isDel ? t.foreground : t.muted)
               .child(selectablePlainText(`${row.key}:td`, d.text || " ", ctx.onSelectionChange, row))
           )
-      );
+      )
+    );
   },
 
   "tool-out": (row, t, ctx) => {
     const tone = statusTone(row.status, t);
-    return div()
+    return ctx.attachRowSize(
+      row.key,
+      div()
+      .id(`sz-${row.key}`)
       .w_full()
       .min_w(0)
       .pl(16)
@@ -1187,7 +1213,8 @@ const ROW_RENDERERS = {
           .text_size(ctx.monoSize - 0.5)
           .text_color(row.status === "error" ? t.ansi1 : t.muted)
           .child(selectablePlainText(`${row.key}:to`, row.text || " ", ctx.onSelectionChange, row))
-      );
+      )
+    );
   },
 
   "tool-more": (row, t, ctx) => {
@@ -1228,7 +1255,10 @@ const ROW_RENDERERS = {
 
   notice: (row, t, ctx) => {
     const color = row.level === "warning" ? t.ansi3 : row.level === "error" ? t.ansi1 : t.muted;
-    return div()
+    return ctx.attachRowSize(
+      row.key,
+      div()
+      .id(`sz-${row.key}`)
       .w_full()
       .min_w(0)
       .pl(16)
@@ -1248,11 +1278,15 @@ const ROW_RENDERERS = {
           .text_size(11.5)
           .text_color(color)
           .child(selectablePlainText(`${row.key}:nt`, row.text || "", ctx.onSelectionChange, row))
-      );
+      )
+    );
   },
 
   error: (row, t, ctx) =>
-    div()
+    ctx.attachRowSize(
+      row.key,
+      div()
+      .id(`sz-${row.key}`)
       .w_full()
       .min_w(0)
       .pl(16)
@@ -1272,11 +1306,13 @@ const ROW_RENDERERS = {
           .text_size(12)
           .text_color(t.ansi1)
           .child(selectablePlainText(`${row.key}:er`, row.text || "", ctx.onSelectionChange, row))
-      ),
+      )
+    ),
 };
 
 export function createRowRenderContext(opts = {}) {
   const onRowClick = typeof opts.onRowClick === "function" ? opts.onRowClick : null;
+  const onRowSizeChange = typeof opts.onRowSizeChange === "function" ? opts.onRowSizeChange : null;
   return {
     _isRowCtx: true,
     fontSize: opts.fontSize || 13,
@@ -1288,6 +1324,9 @@ export function createRowRenderContext(opts = {}) {
     onSelectionChange: typeof opts.onSelectionChange === "function" ? opts.onSelectionChange : null,
     attachRowClick: onRowClick
       ? (key, el) => el.on_click((_e, cx) => onRowClick(key, cx))
+      : (_key, el) => el,
+    attachRowSize: onRowSizeChange
+      ? (key, el) => el.on_size_change((size, cx) => onRowSizeChange(key, size, cx))
       : (_key, el) => el,
   };
 }

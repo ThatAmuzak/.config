@@ -6,7 +6,294 @@ import {
   normalizeCapabilities,
 } from "./protocol.mjs";
 
-const MAX_EVENT_LOG = 2000;
+const MAX_EVENT_LOG = 6000;
+const EVENT_LOG_RECENT_UNCOMPACTED = 200;
+const MAX_HYDRATE_BYTES = 512 * 1024;
+const DEFAULT_MOBILE_OUTPUT_BYTES = 1024;
+const DEFAULT_MOBILE_TAIL_LINES = 12;
+const DEFAULT_MOBILE_DIFF_LINES = 12;
+const DEFAULT_MOBILE_THINKING_CHARS = 300;
+const DEFAULT_MOBILE_ARG_STR_CHARS = 256;
+
+const COLLAPSED_BY_DEFAULT_TOOLS = new Set([
+  "read",
+  "read_file",
+  "grep",
+  "grep_search",
+  "glob",
+  "find",
+  "find_by_name",
+  "list_dir",
+  "list_files",
+  "ls",
+  "search",
+]);
+
+const SUMMARY_ARG_KEYS = new Set([
+  "path",
+  "file_path",
+  "filePath",
+  "Path",
+  "target_file",
+  "TargetFile",
+  "offset",
+  "limit",
+  "StartLine",
+  "EndLine",
+  "command",
+  "CommandLine",
+  "pattern",
+  "query",
+  "SearchPath",
+  "DirectoryPath",
+  "tool",
+  "action",
+]);
+
+export function isCollapsedByDefaultTool(toolName) {
+  return COLLAPSED_BY_DEFAULT_TOOLS.has(String(toolName || "").trim().toLowerCase());
+}
+
+export function countLines(text) {
+  if (!text) return 0;
+  let lines = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) lines += 1;
+  }
+  return lines;
+}
+
+export function sliceUtf8Safe(text, maxBytes) {
+  const buf = Buffer.from(String(text || ""), "utf8");
+  if (buf.length <= maxBytes) return { text: String(text || ""), truncated: false, bytes: buf.length };
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return {
+    text: buf.subarray(0, end).toString("utf8"),
+    truncated: true,
+    bytes: buf.length,
+  };
+}
+
+export function projectSlimArgs(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return { args: null, argsTruncated: false };
+  }
+  const out = {};
+  let truncated = false;
+  for (const [k, v] of Object.entries(args)) {
+    if (!SUMMARY_ARG_KEYS.has(k)) {
+      truncated = true;
+      continue;
+    }
+    if (typeof v === "string" && v.length > DEFAULT_MOBILE_ARG_STR_CHARS) {
+      out[k] = v.slice(0, DEFAULT_MOBILE_ARG_STR_CHARS);
+      truncated = true;
+    } else if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+      out[k] = v;
+    } else {
+      truncated = true;
+    }
+  }
+  return { args: out, argsTruncated: truncated };
+}
+
+export function projectOutputTail(output, maxLines = DEFAULT_MOBILE_TAIL_LINES, maxBytes = DEFAULT_MOBILE_OUTPUT_BYTES) {
+  const raw = typeof output === "string" ? output : "";
+  if (!raw) return "";
+  const lines = raw.split(/\r?\n/);
+  const tailLines = lines.length > maxLines ? lines.slice(-maxLines) : lines;
+  const joined = tailLines.join("\n");
+  const buf = Buffer.from(joined, "utf8");
+  if (buf.length <= maxBytes) return joined;
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+  return buf.subarray(start).toString("utf8");
+}
+
+export function projectOutputPreview(output, maxBytes = DEFAULT_MOBILE_OUTPUT_BYTES) {
+  const raw = typeof output === "string" ? output : "";
+  const outL = countLines(raw);
+  const sliced = sliceUtf8Safe(raw, maxBytes);
+  return {
+    output: sliced.text,
+    outputTruncated: sliced.truncated,
+    outputBytes: sliced.bytes,
+    outputLines: outL,
+  };
+}
+
+function splitDiffLines(text) {
+  if (!text) return [];
+  return String(text).replace(/\r\n/g, "\n").split("\n");
+}
+
+function countUnifiedDiffStats(text) {
+  let added = 0;
+  let removed = 0;
+  const lines = splitDiffLines(text);
+  for (const line of lines) {
+    if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
+  }
+  return { added, removed, lineCount: lines.length };
+}
+
+export function projectDiffsPreview(diffs, maxLines = DEFAULT_MOBILE_DIFF_LINES) {
+  if (!Array.isArray(diffs) || diffs.length === 0) {
+    return { diffs: [], diffTruncated: false, diffAdded: 0, diffRemoved: 0 };
+  }
+  let totalAdded = 0;
+  let totalRemoved = 0;
+  let truncated = false;
+  let remaining = maxLines;
+  const out = [];
+
+  for (const d of diffs) {
+    if (!d || typeof d !== "object") continue;
+    const rawUnified = typeof d.unified === "string"
+      ? d.unified
+      : typeof d.diff === "string"
+        ? d.diff
+        : typeof d.patch === "string"
+          ? d.patch
+          : null;
+
+    if (rawUnified !== null) {
+      const stats = countUnifiedDiffStats(rawUnified);
+      totalAdded += stats.added;
+      totalRemoved += stats.removed;
+      if (remaining > 0) {
+        const lines = splitDiffLines(rawUnified);
+        const take = lines.slice(0, remaining);
+        remaining -= take.length;
+        if (lines.length > take.length) truncated = true;
+        const entry = { path: d.path ?? null };
+        if (typeof d.unified === "string") entry.unified = take.join("\n");
+        else if (typeof d.diff === "string") entry.diff = take.join("\n");
+        else entry.patch = take.join("\n");
+        out.push(entry);
+      } else {
+        truncated = true;
+      }
+      continue;
+    }
+
+    const oldLines = typeof d.oldText === "string" ? splitDiffLines(d.oldText) : [];
+    const newLines = typeof d.newText === "string" ? splitDiffLines(d.newText) : [];
+    totalRemoved += oldLines.length;
+    totalAdded += newLines.length;
+    if (remaining > 0) {
+      const maxOld = Math.min(oldLines.length, Math.max(1, Math.floor(remaining / 2)));
+      const maxNew = Math.min(newLines.length, Math.max(1, remaining - maxOld));
+      remaining -= maxOld + maxNew;
+      if (oldLines.length > maxOld || newLines.length > maxNew) truncated = true;
+      out.push({
+        path: d.path ?? null,
+        oldText: oldLines.slice(0, maxOld).join("\n"),
+        newText: newLines.slice(0, maxNew).join("\n"),
+      });
+    } else {
+      truncated = true;
+    }
+  }
+
+  return { diffs: out, diffTruncated: truncated, diffAdded: totalAdded, diffRemoved: totalRemoved };
+}
+
+export function projectItemForMobile(
+  item,
+  {
+    maxOutputBytes = DEFAULT_MOBILE_OUTPUT_BYTES,
+    maxDiffLines = DEFAULT_MOBILE_DIFF_LINES,
+    maxThinkingChars = DEFAULT_MOBILE_THINKING_CHARS,
+  } = {}
+) {
+  if (!item || typeof item !== "object") return item;
+
+  if (item.role === "assistant") {
+    const out = {
+      id: item.id,
+      role: "assistant",
+      text: item.text ?? "",
+      done: item.done !== false,
+      ts: item.ts ?? 0,
+    };
+    if (item.stopReason) out.stopReason = item.stopReason;
+    if (item.errorMessage) out.errorMessage = item.errorMessage;
+    if (Array.isArray(item.media) && item.media.length > 0) out.media = item.media;
+    const rawThinking = typeof item.thinking === "string" ? item.thinking : "";
+    if (rawThinking) {
+      if (out.done && rawThinking.length > maxThinkingChars) {
+        out.thinking = rawThinking.slice(0, maxThinkingChars);
+        out.thinkingTruncated = true;
+        out.thinkingBytes = Buffer.byteLength(rawThinking, "utf8");
+      } else {
+        out.thinking = rawThinking;
+      }
+    }
+    // Omit blocks[] unless it carries inline media blocks that text/thinking alone cannot represent.
+    if (Array.isArray(item.blocks) && item.blocks.some((b) => b && b.media)) {
+      out.blocks = item.blocks;
+    }
+    return out;
+  }
+
+  if (item.role === "tool") {
+    const { args, argsTruncated } = projectSlimArgs(item.args);
+    const rawOutput = typeof item.output === "string" ? item.output : "";
+    const outBytes = Buffer.byteLength(rawOutput, "utf8");
+    const outLines = countLines(rawOutput);
+    const stripOutput =
+      item.status === "done" && !item.isError && isCollapsedByDefaultTool(item.toolName);
+
+    let output;
+    let outputTruncated;
+    if (stripOutput) {
+      output = "";
+      outputTruncated = outBytes > 0;
+    } else if (item.status === "running") {
+      output = projectOutputTail(rawOutput, DEFAULT_MOBILE_TAIL_LINES, maxOutputBytes);
+      outputTruncated = output.length < rawOutput.length;
+    } else {
+      const preview = projectOutputPreview(rawOutput, maxOutputBytes);
+      output = preview.output;
+      outputTruncated = preview.outputTruncated;
+    }
+
+    const diffProj = projectDiffsPreview(item.diffs, maxDiffLines);
+    const out = {
+      id: item.id,
+      role: "tool",
+      toolCallId: item.toolCallId || item.id,
+      toolName: item.toolName || "tool",
+      status: item.status || "done",
+      isError: Boolean(item.isError),
+      ts: item.ts ?? 0,
+    };
+    if (args) out.args = args;
+    if (argsTruncated) out.argsTruncated = true;
+    if (output) out.output = output;
+    if (outputTruncated) {
+      out.outputTruncated = true;
+      out.outputBytes = outBytes;
+      out.outputLines = outLines;
+    }
+    if (diffProj.diffs.length > 0) out.diffs = diffProj.diffs;
+    if (diffProj.diffTruncated) out.diffTruncated = true;
+    if (diffProj.diffAdded > 0) out.diffAdded = diffProj.diffAdded;
+    if (diffProj.diffRemoved > 0) out.diffRemoved = diffProj.diffRemoved;
+    if (Array.isArray(item.media) && item.media.length > 0) out.media = item.media;
+    if (Number.isInteger(item.exitCode)) out.exitCode = item.exitCode;
+    if (Number.isFinite(item.durationMs)) out.durationMs = item.durationMs;
+    if (item.filePath) out.filePath = item.filePath;
+    if (item.startedAt) out.startedAt = item.startedAt;
+    if (item.completedAt) out.completedAt = item.completedAt;
+    return out;
+  }
+
+  return item;
+}
 const SKILL_INVOCATION_RE = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/;
 const EXPANDED_SKILL_RE = /^<skill name="([^"]+)" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/;
 
@@ -109,37 +396,65 @@ export class SessionTimeline {
 
   apply(rawEvent) {
     this.seq += 1;
-    const event = { ...rawEvent, seq: this.seq, sessionId: this.meta.id };
+    const isRestoring = rawEvent?._restoring === true;
+    const cleanedRaw = isRestoring ? { ...rawEvent } : rawEvent;
+    if (isRestoring) delete cleanedRaw._restoring;
+    const event = { ...cleanedRaw, seq: this.seq, sessionId: this.meta.id };
     this.meta.updatedAt = event.ts ?? Date.now();
 
     switch (event.type) {
       case "session_ready": {
-        if (event.replace === true) {
+        if (event.replace === true && !isRestoring) {
           this.#resetState();
         }
         const prevStatus = this.meta.status;
-        this.meta.status = "idle";
-        if (prevStatus !== "idle") this.meta.statusChangedAt = event.ts ?? Date.now();
+        const nextStatus =
+          isRestoring && this.meta.pendingRequests.length > 0 ? "blocked" : "idle";
+        this.meta.status = nextStatus;
+        if (prevStatus !== nextStatus) this.meta.statusChangedAt = event.ts ?? Date.now();
         this.meta.capabilities = normalizeCapabilities(event.capabilities ?? this.meta.capabilities);
-        if (event.nativeSessionId !== undefined) this.meta.nativeSessionId = event.nativeSessionId;
-        if (event.sessionFile !== undefined) this.meta.sessionFile = event.sessionFile;
+        if (event.nativeSessionId !== undefined && (!isRestoring || event.nativeSessionId !== null)) {
+          this.meta.nativeSessionId = event.nativeSessionId;
+        }
+        if (event.sessionFile !== undefined && (!isRestoring || event.sessionFile !== null)) {
+          this.meta.sessionFile = event.sessionFile;
+        }
         if (event.sessionName !== undefined) {
-          if (event.sessionName !== null || !this.meta.isSubagent || !this.meta.sessionName) {
+          const keepExisting =
+            (isRestoring && !event.sessionName && Boolean(this.meta.sessionName)) ||
+            (event.sessionName === null && this.meta.isSubagent && Boolean(this.meta.sessionName));
+          if (!keepExisting) {
             this.meta.sessionName = event.sessionName;
           }
         }
-        if (event.model !== undefined) this.meta.model = event.model;
-        if (event.thinkingLevel !== undefined) this.meta.thinkingLevel = event.thinkingLevel;
-        if (Array.isArray(event.availableModels)) this.meta.availableModels = event.availableModels;
-        if (Array.isArray(event.availableThinkingLevels)) {
+        if (event.model !== undefined && (!isRestoring || event.model !== null)) {
+          this.meta.model = event.model;
+        }
+        if (event.thinkingLevel !== undefined && (!isRestoring || event.thinkingLevel !== null)) {
+          this.meta.thinkingLevel = event.thinkingLevel;
+        }
+        if (Array.isArray(event.availableModels) && (!isRestoring || event.availableModels.length > 0)) {
+          this.meta.availableModels = event.availableModels;
+        }
+        if (
+          Array.isArray(event.availableThinkingLevels) &&
+          (!isRestoring || event.availableThinkingLevels.length > 0)
+        ) {
           this.meta.availableThinkingLevels = event.availableThinkingLevels;
         }
-        if (Array.isArray(event.commands)) this.meta.commands = event.commands;
-        if (event.startupContext !== undefined) this.meta.startupContext = event.startupContext;
+        if (Array.isArray(event.commands) && (!isRestoring || event.commands.length > 0)) {
+          this.meta.commands = event.commands;
+        }
+        if (event.startupContext !== undefined && (!isRestoring || event.startupContext !== null)) {
+          this.meta.startupContext = event.startupContext;
+        }
         if (Array.isArray(event.history) && event.history.length > 0 && this.items.length === 0) {
           this.#hydrateHistory(event.history);
         }
-        if (event.usage) this.#mergeUsage(event.usage);
+        if (event.usage) {
+          if (isRestoring) this.#mergeUsageNonZero(event.usage);
+          else this.#mergeUsage(event.usage);
+        }
         break;
       }
 
@@ -357,6 +672,7 @@ export class SessionTimeline {
         item.args = event.args ?? item.args;
         item.status = "running";
         if (Array.isArray(event.diffs)) item.diffs = event.diffs;
+        if (Array.isArray(event.media) && event.media.length > 0) item.media = event.media;
         if (event.filePath) item.filePath = event.filePath;
         break;
       }
@@ -494,9 +810,45 @@ export class SessionTimeline {
 
     this.eventLog.push(event);
     if (this.eventLog.length > MAX_EVENT_LOG) {
-      this.eventLog.splice(0, this.eventLog.length - MAX_EVENT_LOG);
+      this.#compactEventLog();
+      if (this.eventLog.length > MAX_EVENT_LOG) {
+        this.eventLog.splice(0, this.eventLog.length - MAX_EVENT_LOG);
+      }
     }
     return event;
+  }
+
+  #compactEventLog() {
+    const keepTail = Math.min(EVENT_LOG_RECENT_UNCOMPACTED, this.eventLog.length);
+    const compactEnd = this.eventLog.length - keepTail;
+    if (compactEnd <= 1) return;
+
+    const compacted = [];
+    for (let i = 0; i < compactEnd; i++) {
+      const cur = this.eventLog[i];
+      const prev = compacted.length > 0 ? compacted[compacted.length - 1] : null;
+      if (
+        prev &&
+        (cur.type === "text_delta" || cur.type === "thinking_delta") &&
+        prev.type === cur.type &&
+        prev.messageId === cur.messageId &&
+        (prev.contentIndex ?? 0) === (cur.contentIndex ?? 0)
+      ) {
+        compacted[compacted.length - 1] = {
+          ...prev,
+          delta: `${prev.delta ?? ""}${cur.delta ?? ""}`,
+          fromSeq: prev.fromSeq ?? prev.seq,
+          seq: cur.seq,
+          ts: cur.ts ?? prev.ts,
+        };
+      } else {
+        compacted.push(cur);
+      }
+    }
+    for (let i = compactEnd; i < this.eventLog.length; i++) {
+      compacted.push(this.eventLog[i]);
+    }
+    this.eventLog = compacted;
   }
 
   #computeLastPreview() {
@@ -565,22 +917,135 @@ export class SessionTimeline {
     };
   }
 
+  canDeltaFrom(sinceSeq) {
+    if (!Number.isInteger(sinceSeq) || sinceSeq < 0) return false;
+    if (sinceSeq === this.seq) return true;
+    if (this.eventLog.length === 0) return false;
+    const first = this.eventLog[0];
+    const earliest = first.fromSeq ?? first.seq;
+    if (sinceSeq < earliest - 1 || sinceSeq > this.seq) return false;
+    for (let i = 0; i < this.eventLog.length; i++) {
+      const ev = this.eventLog[i];
+      if (ev.fromSeq !== undefined && sinceSeq >= ev.fromSeq && sinceSeq < ev.seq) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  getDeltaEvents(sinceSeq) {
+    return this.eventLog.filter((e) => (e.fromSeq ?? e.seq) > sinceSeq);
+  }
+
+  getTimelineTail(limit = 30, { mobile = true } = {}) {
+    const clamped = Math.max(1, Math.min(200, Number.isInteger(limit) ? limit : 30));
+    const total = this.items.length;
+    const start = Math.max(0, total - clamped);
+    const slice = this.items.slice(start);
+    return {
+      items: mobile ? slice.map((it) => projectItemForMobile(it)) : slice,
+      hasOlder: start > 0,
+      oldestId: slice.length > 0 ? slice[0].id : null,
+      total,
+    };
+  }
+
+  getTimelinePage(beforeItemId, limit = 35, { mobile = true } = {}) {
+    const clamped = Math.max(1, Math.min(200, Number.isInteger(limit) ? limit : 35));
+    const total = this.items.length;
+    let endIdx = total;
+    if (typeof beforeItemId === "string" && beforeItemId.trim()) {
+      const found = this.items.findIndex((it) => it && it.id === beforeItemId);
+      if (found === -1) {
+        return { items: [], hasOlder: false, oldestId: null, total };
+      }
+      endIdx = found;
+    }
+    const startIdx = Math.max(0, endIdx - clamped);
+    const slice = this.items.slice(startIdx, endIdx);
+    return {
+      items: mobile ? slice.map((it) => projectItemForMobile(it)) : slice,
+      hasOlder: startIdx > 0,
+      oldestId: slice.length > 0 ? slice[0].id : null,
+      total,
+    };
+  }
+
+  getItemDetail(itemId, kind = "all") {
+    const item =
+      this.toolById.get(itemId) ||
+      this.assistantById.get(itemId) ||
+      this.items.find((it) => it && (it.id === itemId || it.toolCallId === itemId));
+    if (!item) return null;
+
+    const result = { itemId: item.id, role: item.role };
+    const want = (k) => kind === "all" || kind === k;
+
+    if (item.role === "assistant" && want("thinking")) {
+      const sliced = sliceUtf8Safe(item.thinking ?? "", MAX_HYDRATE_BYTES);
+      result.thinking = sliced.text;
+      result.truncated = sliced.truncated;
+      result.bytes = sliced.bytes;
+      return result;
+    }
+
+    if (item.role === "tool") {
+      let truncated = false;
+      if (want("output")) {
+        const sliced = sliceUtf8Safe(item.output ?? "", MAX_HYDRATE_BYTES);
+        result.output = sliced.text;
+        result.bytes = sliced.bytes;
+        result.lines = countLines(item.output ?? "");
+        if (sliced.truncated) truncated = true;
+      }
+      if (want("diff")) {
+        result.diffs = Array.isArray(item.diffs) ? item.diffs : [];
+      }
+      if (want("args")) {
+        const rawArgs = JSON.stringify(item.args ?? {});
+        if (Buffer.byteLength(rawArgs, "utf8") <= MAX_HYDRATE_BYTES) {
+          result.args = item.args ?? {};
+        } else {
+          result.args = projectSlimArgs(item.args).args ?? {};
+          truncated = true;
+        }
+      }
+      result.truncated = truncated;
+      return result;
+    }
+
+    return result;
+  }
+
+  getSessionMeta() {
+    return {
+      sessionId: this.meta.id,
+      harness: this.meta.harness,
+      model: this.meta.model,
+      thinkingLevel: this.meta.thinkingLevel,
+      availableThinkingLevels: this.meta.availableThinkingLevels,
+      availableModels: this.meta.availableModels,
+      commands: this.meta.commands,
+      startupContext: this.meta.startupContext,
+      capabilities: this.meta.capabilities,
+      usage: this.meta.usage,
+      nativeSessionId: this.meta.nativeSessionId,
+      sessionFile: this.meta.sessionFile,
+      turnCount: this.meta.turnCount,
+      createdAt: this.meta.createdAt,
+      updatedAt: this.meta.updatedAt,
+    };
+  }
+
   getSnapshot(sinceSeq = null, { deltaOnly = false } = {}) {
     const hasSince = Number.isInteger(sinceSeq) && sinceSeq >= 0;
-    if (deltaOnly === true && hasSince) {
-      const canDelta =
-        sinceSeq === this.seq ||
-        (this.eventLog.length > 0 &&
-          sinceSeq >= this.eventLog[0].seq - 1 &&
-          sinceSeq <= this.seq);
-      if (canDelta) {
-        return {
-          mode: "delta",
-          session: this.getSummary(),
-          events: this.eventLog.filter((e) => e.seq > sinceSeq),
-          seq: this.seq,
-        };
-      }
+    if (deltaOnly === true && hasSince && this.canDeltaFrom(sinceSeq)) {
+      return {
+        mode: "delta",
+        session: this.getSummary(),
+        events: this.getDeltaEvents(sinceSeq),
+        seq: this.seq,
+      };
     }
 
     const base = {
@@ -590,7 +1055,7 @@ export class SessionTimeline {
       seq: this.seq,
     };
     if (hasSince) {
-      base.events = this.eventLog.filter((e) => e.seq > sinceSeq);
+      base.events = this.getDeltaEvents(sinceSeq);
     }
     return base;
   }
@@ -691,6 +1156,72 @@ export class SessionTimeline {
       }
     }
     this.meta.usage = next;
+  }
+
+  exportState({ includeEventLog = true } = {}) {
+    return {
+      meta: structuredClone(this.meta),
+      seq: this.seq,
+      items: structuredClone(this.items),
+      eventLog: includeEventLog ? structuredClone(this.eventLog) : [],
+      activeAssistantId: this.activeAssistantId,
+    };
+  }
+
+  restoreState(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return;
+    if (snapshot.meta && typeof snapshot.meta === "object") {
+      const incoming = structuredClone(snapshot.meta);
+      this.meta = {
+        ...this.meta,
+        ...incoming,
+        capabilities: normalizeCapabilities(incoming.capabilities ?? this.meta.capabilities),
+        usage: { ...createEmptyUsage(), ...(incoming.usage || {}) },
+        queue: {
+          steering: Array.isArray(incoming.queue?.steering) ? incoming.queue.steering : [],
+          followUp: Array.isArray(incoming.queue?.followUp) ? incoming.queue.followUp : [],
+        },
+        pendingRequests: Array.isArray(incoming.pendingRequests) ? incoming.pendingRequests : [],
+        availableModels: Array.isArray(incoming.availableModels) ? incoming.availableModels : [],
+        availableThinkingLevels: Array.isArray(incoming.availableThinkingLevels)
+          ? incoming.availableThinkingLevels
+          : [],
+        commands: Array.isArray(incoming.commands) ? incoming.commands : [],
+      };
+    }
+    this.seq = Number.isInteger(snapshot.seq) && snapshot.seq >= 0 ? snapshot.seq : 0;
+    this.items = Array.isArray(snapshot.items) ? structuredClone(snapshot.items) : [];
+    this.eventLog = Array.isArray(snapshot.eventLog) ? structuredClone(snapshot.eventLog) : [];
+    this.assistantById.clear();
+    this.toolById.clear();
+    this.activeAssistantId = null;
+    for (const item of this.items) {
+      if (!item || typeof item !== "object") continue;
+      if (item.role === "tool" && (item.toolCallId || item.id)) {
+        this.toolById.set(item.toolCallId || item.id, item);
+      } else if (item.role === "assistant" && item.id) {
+        this.assistantById.set(item.id, item);
+        if (!item.done) this.activeAssistantId = item.id;
+      }
+    }
+    if (typeof snapshot.activeAssistantId === "string" && this.assistantById.has(snapshot.activeAssistantId)) {
+      this.activeAssistantId = snapshot.activeAssistantId;
+    }
+  }
+
+  #mergeUsageNonZero(patch) {
+    if (!patch || typeof patch !== "object") return;
+    const filtered = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined || v === null) continue;
+      if (typeof v === "number" && v === 0 && Number.isFinite(this.meta.usage?.[k]) && this.meta.usage[k] > 0) {
+        continue;
+      }
+      filtered[k] = v;
+    }
+    if (Object.keys(filtered).length > 0) {
+      this.#mergeUsage(filtered);
+    }
   }
 
   #hydrateHistory(history) {

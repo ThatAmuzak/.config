@@ -547,8 +547,11 @@ export class PickerController {
       let ref = rawRef;
       if (harness && rawRef) {
         if (rawRef.startsWith(`${harness}:`)) ref = rawRef;
-        else if (rawRef.startsWith(`${harness}/`)) ref = `${harness}:${rawRef.slice(harness.length + 1)}`;
-        else ref = `${harness}:${rawRef}`;
+        else if (String(harness).toLowerCase() === "agy" && rawRef.startsWith(`${harness}/`)) {
+          ref = `${harness}:${rawRef.slice(harness.length + 1)}`;
+        } else {
+          ref = `${harness}:${rawRef}`;
+        }
       }
       const savedRange = p.savedRange;
       this.close(cx, false);

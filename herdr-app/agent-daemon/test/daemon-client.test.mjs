@@ -582,3 +582,50 @@ test("daemon relaunch retries after cooldown instead of latching forever", async
 
   await client.close();
 });
+
+test("planned daemon reloading frame triggers fast reloading reconnect phase", async () => {
+  let connectCount = 0;
+  let sock1;
+  let sock2;
+  testState.connectImpl = async () => {
+    connectCount += 1;
+    if (connectCount === 1) {
+      sock1 = createMockSocket();
+      return sock1;
+    }
+    sock2 = createMockSocket();
+    return sock2;
+  };
+
+  const disconnects = [];
+  const reconnects = [];
+  const cx = createFakeCx();
+  const client = new DaemonClient({
+    onDisconnect: (info) => disconnects.push(info),
+    onReconnect: (info) => reconnects.push(info),
+    heartbeatIntervalMs: 0,
+    backoffBaseMs: 1000,
+    backoffMaxMs: 8000,
+  });
+
+  await client.connect(cx);
+  sock1.pushJson({ type: "reloading", reason: "Daemon reloaded", retryAfterMs: 120, generation: 2 });
+  sock1.pushRaw(null);
+  await flush();
+
+  assert.equal(disconnects.length, 1);
+  assert.equal(disconnects[0].phase, "reloading");
+  assert.equal(disconnects[0].nextRetryMs, 120);
+  const timers = activeTimers(cx, "after");
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 120);
+
+  await runTimer(timers[0], cx);
+  await flush();
+
+  assert.equal(client.connected, true);
+  assert.equal(client.phase, "connected");
+  assert.equal(reconnects.length, 1);
+
+  await client.close();
+});

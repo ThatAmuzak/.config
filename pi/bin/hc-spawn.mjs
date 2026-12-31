@@ -16,7 +16,7 @@ import {
 
 function usage() {
   console.error(
-    "Usage: hc-spawn [--template <name>] --name <name> [--cwd <dir>] [--harness <pi|agy>] [--model <provider/id|id>] [--provider <name>] [--thinking <level>] [--parent <id>] [--space <id>] [--no-model-inherit] [--outlive-parent] [--legacy-hc] [--dry-run] <task>"
+    "Usage: hc-spawn [--template <name>] --name <name> [--cwd <dir>] [--harness <pi|agy|opencode>] [--model <provider/id|id>] [--provider <name>] [--thinking <level>] [--parent <id>] [--space <id>] [--no-model-inherit] [--outlive-parent] [--legacy-hc] [--dry-run] <task>"
   );
   process.exit(2);
 }
@@ -98,7 +98,9 @@ function parseTemplate(tplPath) {
   if (cmdArgs[0]) {
     const base = path.basename(cmdArgs[0]).toLowerCase();
     if (base === "agy" || base === "agy.exe") templateHarness = "agy";
-    else if (base === "pi" || base === "pi.cmd" || base === "pi.exe") templateHarness = "pi";
+    else if (base === "opencode" || base === "opencode.exe" || base === "opencode.cmd") {
+      templateHarness = "opencode";
+    } else if (base === "pi" || base === "pi.cmd" || base === "pi.exe") templateHarness = "pi";
   }
 
   for (let i = 1; i < cmdArgs.length; i++) {
@@ -178,8 +180,8 @@ if (!name || !task) usage();
 
 if (harness !== null) {
   harness = harness.trim().toLowerCase();
-  if (harness !== "pi" && harness !== "agy") {
-    console.error(`Unsupported harness: ${harness} (expected pi or agy)`);
+  if (harness !== "pi" && harness !== "agy" && harness !== "opencode") {
+    console.error(`Unsupported harness: ${harness} (expected pi, agy, or opencode)`);
     process.exit(2);
   }
 }
@@ -214,13 +216,28 @@ if (template) {
   } = parseTemplate(tplPath));
 }
 
-let explicitProvider = provider;
-let explicitModel = model;
+let explicitProvider = provider ? provider.trim() : null;
+let explicitModel = model ? model.trim() : null;
+let inferredHarnessFromModel = null;
+if (explicitModel && /^opencode:/i.test(explicitModel)) {
+  inferredHarnessFromModel = "opencode";
+  explicitModel = explicitModel.slice("opencode:".length).trim();
+} else if (explicitModel && /^agy:/i.test(explicitModel)) {
+  inferredHarnessFromModel = "agy";
+  explicitModel = explicitModel.slice("agy:".length).trim();
+}
 if (explicitModel && !explicitProvider && explicitModel.includes("/")) {
   const slash = explicitModel.indexOf("/");
   explicitProvider = explicitModel.slice(0, slash);
   explicitModel = explicitModel.slice(slash + 1);
 }
+const inferredHarnessFromProvider =
+  explicitProvider?.toLowerCase() === "agy"
+    ? "agy"
+    : explicitProvider?.toLowerCase() === "opencode"
+      ? "opencode"
+      : null;
+const explicitInferredHarness = inferredHarnessFromModel || inferredHarnessFromProvider;
 
 const daemonStateHint = readDaemonState(appHome);
 const parentDaemonSession =
@@ -230,10 +247,7 @@ const parentDaemonSession =
 const parentTerminalInfo =
   !legacyHc && parent && !isDaemonSessionId(parent) ? resolveHcTerminalInfo(parent) : null;
 
-let resolvedHarness = harness || templateHarness;
-if (!resolvedHarness && explicitProvider === "agy") {
-  resolvedHarness = "agy";
-}
+let resolvedHarness = harness || explicitInferredHarness || templateHarness;
 if (!resolvedHarness && parentDaemonSession?.harness && !explicitModel && !templateModel) {
   resolvedHarness = parentDaemonSession.harness;
 }
@@ -241,8 +255,10 @@ if (!resolvedHarness) {
   resolvedHarness = "pi";
 }
 
-let resolvedProvider = explicitProvider || templateProvider;
-let resolvedModel = explicitModel || templateModel;
+const templateMatchesHarness = !templateHarness || templateHarness === resolvedHarness;
+let resolvedProvider =
+  explicitProvider || (!explicitModel && templateMatchesHarness ? templateProvider : null);
+let resolvedModel = explicitModel || (templateMatchesHarness ? templateModel : null);
 let resolvedThinking = thinking || templateThinking;
 
 if (!resolvedModel && !noModelInherit && parent) {
@@ -270,6 +286,9 @@ if (!resolvedModel && !noModelInherit && parent) {
 }
 
 if (legacyHc) {
+  if (!template && resolvedHarness !== "pi") {
+    cmdArgs = [resolvedHarness];
+  }
   const filtered = [];
   for (let i = 0; i < cmdArgs.length; i++) {
     const tok = cmdArgs[i];
@@ -356,6 +375,9 @@ if (template) sessionOptions.template = template;
 if (resolvedProvider) sessionOptions.provider = resolvedProvider;
 if (resolvedModel) sessionOptions.model = resolvedModel;
 if (resolvedThinking) sessionOptions.thinkingLevel = resolvedThinking;
+if (resolvedHarness === "opencode") {
+  sessionOptions.skipPermissions = true;
+}
 if (resolvedHarness === "pi" && templateTools.length > 0) {
   sessionOptions.tools = templateTools;
 }
@@ -367,9 +389,9 @@ if (resolvedHarness === "pi" && piAppendSystemPrompt) {
   sessionOptions.appendSystemPrompt = piAppendSystemPrompt;
 }
 
-// Keep `task` at byte 0 for agy so leading `/command` or `/skill` triggers natively.
+// Keep `task` at byte 0 for agy and opencode so leading `/command` or `/skill` triggers natively.
 const firstText =
-  resolvedHarness === "agy"
+  resolvedHarness === "agy" || resolvedHarness === "opencode"
     ? [task, templateBody, parentCallbackInstruction].filter(Boolean).join("\n\n")
     : task;
 

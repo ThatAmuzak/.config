@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DeltaCoalescer } from "./coalescer.mjs";
@@ -187,6 +188,15 @@ export class SessionRegistry {
     this.sessions = new Map();
     this.modelsByHarness = new Map();
     this.lobbySubscribers = new Set();
+    this.mobileV2Clients = new Set();
+  }
+
+  registerMobileV2Client(client) {
+    this.mobileV2Clients.add(client);
+  }
+
+  unregisterMobileV2Client(client) {
+    this.mobileV2Clients.delete(client);
   }
 
   registerAdapter(harness, factory) {
@@ -287,54 +297,142 @@ export class SessionRegistry {
     return entry.timeline.getSnapshot(sinceSeq, options);
   }
 
-  // internal is strictly for in-process adapter dependency injection (e.g., tests).
-  // Never pass network payload fields into internal.
-  async createSession(rawOptions = {}, internal = {}) {
-    const options = sanitizeSessionOptions(rawOptions);
-    const harness = options.harness || "pi";
-    const factory = this.adapters.get(harness);
-    if (!factory) {
-      throw new Error(`Unsupported harness: ${harness}`);
+  getBusySessionCount() {
+    let count = 0;
+    for (const entry of this.sessions.values()) {
+      if (entry.closing) continue;
+      if (
+        entry.timeline.meta.streaming ||
+        (Array.isArray(entry.timeline.meta.pendingRequests) &&
+          entry.timeline.meta.pendingRequests.length > 0)
+      ) {
+        count += 1;
+      }
     }
+    return count;
+  }
 
-    const id = options.id || `sess_${crypto.randomBytes(6).toString("hex")}`;
-    if (this.sessions.has(id)) {
-      throw new Error(`Session already exists: ${id}`);
+  isSessionBusy(entry, callerSessionId = null) {
+    if (!entry || entry.closing) return false;
+    if (callerSessionId && entry.id === callerSessionId) return true;
+    if (entry.timeline.meta.streaming) return true;
+    if (
+      Array.isArray(entry.timeline.meta.pendingRequests) &&
+      entry.timeline.meta.pendingRequests.length > 0
+    ) {
+      return true;
     }
+    return false;
+  }
 
-    const cwd = normalizeSessionCwd(options.cwd) || path.resolve(process.cwd());
-    const terminalId = typeof options.terminalId === "string" ? options.terminalId.trim() : "";
-    const initialSpace = options.space || null;
-    const initialSpaceName = options.spaceName || null;
-    const origin =
-      typeof internal.origin === "string" && internal.origin.trim()
-        ? internal.origin.trim()
-        : null;
-    const timeline = new SessionTimeline({
-      id,
-      harness,
-      cwd,
-      terminalId,
-      name: options.name || "",
-      isSubagent: Boolean(options.isSubagent),
-      parent: options.parent || null,
-      space: initialSpace,
-      spaceName: initialSpaceName,
-      paneId: options.paneId || null,
-      origin,
-      template: options.template || null,
+  exportSessionCheckpoint(entry, { includeEventLog = false } = {}) {
+    entry.coalescer?.flush?.();
+    return {
+      id: entry.id,
+      harness: entry.harness,
+      cwd: entry.cwd,
+      terminalId: entry.terminalId || "",
+      origin: entry.timeline?.meta?.origin ?? null,
+      options: entry.options ? structuredClone(entry.options) : {},
+      timeline: entry.timeline.exportState({ includeEventLog }),
+      deferredMessages: Array.isArray(entry.deferredMessages)
+        ? structuredClone(entry.deferredMessages)
+        : [],
+      autoTitled: Boolean(entry.autoTitled),
+    };
+  }
+
+  exportAllCheckpoints({ includeEventLog = false } = {}) {
+    const entries = Array.from(this.sessions.values()).filter((e) => !e.closing);
+    // Order parents before children so parent lookups resolve cleanly on restore.
+    entries.sort((a, b) => {
+      const aSub = a.timeline?.meta?.isSubagent ? 1 : 0;
+      const bSub = b.timeline?.meta?.isSubagent ? 1 : 0;
+      if (aSub !== bSub) return aSub - bSub;
+      return (a.timeline?.meta?.createdAt ?? 0) - (b.timeline?.meta?.createdAt ?? 0);
     });
-    const subscribers = new Set();
+    return entries.map((entry) => this.exportSessionCheckpoint(entry, { includeEventLog }));
+  }
 
-    const spaceLookup =
-      (initialSpace && !initialSpaceName) || (!initialSpace && initialSpaceName)
-        ? ensureHerdrSpace({
-            space: initialSpace,
-            spaceName: initialSpaceName,
-            folder: cwd,
-            config: this.config,
-          }).catch(() => ({ space: initialSpace, spaceName: initialSpaceName, created: false }))
-        : null;
+  buildResumeOptions(checkpoint, { allowResumePointer = true } = {}) {
+    const meta = checkpoint?.timeline?.meta || {};
+    const base = sanitizeSessionOptions(checkpoint?.options || {});
+    delete base.id;
+    delete base.continue;
+    delete base.resume;
+    delete base.sessionPath;
+    delete base.sessionFile;
+    delete base.conversationId;
+
+    const harness = checkpoint.harness || base.harness || "pi";
+    const out = {
+      ...base,
+      harness,
+      cwd: normalizeSessionCwd(checkpoint.cwd || meta.cwd || base.cwd) || path.resolve(process.cwd()),
+    };
+
+    const termId = checkpoint.terminalId || meta.terminalId || base.terminalId;
+    if (termId) out.terminalId = termId;
+    if (meta.sessionName) out.name = meta.sessionName;
+    if (meta.space) out.space = meta.space;
+    if (meta.spaceName) out.spaceName = meta.spaceName;
+    if (meta.paneId) out.paneId = meta.paneId;
+    if (meta.isSubagent) out.isSubagent = true;
+    if (meta.parent) out.parent = meta.parent;
+    if (meta.template) out.template = meta.template;
+
+    if (meta.model) {
+      if (typeof meta.model === "string") {
+        out.model = meta.model;
+      } else if (typeof meta.model === "object") {
+        if (meta.model.provider) out.provider = meta.model.provider;
+        if (harness === "opencode" && meta.model.ref) {
+          out.model = meta.model.ref;
+        } else if (meta.model.id) {
+          out.model = meta.model.id;
+        } else if (meta.model.ref) {
+          out.model = meta.model.ref;
+        }
+      }
+    }
+    if (meta.thinkingLevel) {
+      out.thinkingLevel = meta.thinkingLevel;
+      if (harness === "agy" || harness === "opencode") {
+        out.effort = meta.thinkingLevel;
+      }
+    }
+
+    if (allowResumePointer && base.noSession !== true) {
+      if (harness === "pi") {
+        const sf = typeof meta.sessionFile === "string" ? meta.sessionFile.trim() : "";
+        if (sf && fs.existsSync(sf)) {
+          out.sessionFile = sf;
+        }
+      } else if (harness === "agy" || harness === "opencode") {
+        const nativeId = typeof meta.nativeSessionId === "string" ? meta.nativeSessionId.trim() : "";
+        if (nativeId) {
+          out.conversationId = nativeId;
+        }
+      }
+    }
+
+    return out;
+  }
+
+  #buildSessionEntry({
+    id,
+    harness,
+    cwd,
+    terminalId = "",
+    timeline,
+    options = {},
+    internal = {},
+    deferredMessages = [],
+    autoTitled = false,
+    readyForLobby = false,
+    pendingAdapterRecycle = false,
+  }) {
+    const subscribers = new Set();
 
     const broadcast = (message) => {
       const payload = JSON.stringify(message);
@@ -377,7 +475,8 @@ export class SessionRegistry {
         entry.autoTitled ||
         entry.autoTitleInFlight ||
         timeline.meta.isSubagent ||
-        timeline.meta.sessionName
+        timeline.meta.sessionName ||
+        !entry.adapter
       ) {
         return;
       }
@@ -475,6 +574,15 @@ export class SessionRegistry {
         this.recordHarnessModels(harness, rawEvent.availableModels);
       }
       broadcast({ type: "event", event: sequenced });
+      if (this.mobileV2Clients.size > 0) {
+        for (const client of this.mobileV2Clients) {
+          if (client.closed) {
+            this.mobileV2Clients.delete(client);
+            continue;
+          }
+          client.mobileSync?.pushEvent(id, sequenced, timeline);
+        }
+      }
 
       if (entry.readyForLobby && !entry.closing) {
         const ts = sequenced.ts ?? Date.now();
@@ -572,7 +680,7 @@ export class SessionRegistry {
         const next = entry.deferredMessages.shift();
         emitDeferredQueueUpdate();
         setImmediate(() => {
-          if (entry.closing || timeline.meta.streaming) {
+          if (entry.closing || timeline.meta.streaming || !entry.adapter) {
             entry.deferredMessages.unshift(next);
             emitDeferredQueueUpdate();
             return;
@@ -586,6 +694,19 @@ export class SessionRegistry {
             });
           });
         });
+      } else if (
+        rawEvent.type === "turn_completed" &&
+        entry.pendingAdapterRecycle &&
+        !entry.closing &&
+        !timeline.meta.streaming &&
+        timeline.meta.pendingRequests.length === 0 &&
+        entry.deferredMessages.length === 0
+      ) {
+        entry.pendingAdapterRecycle = false;
+        const timer = setTimeout(() => {
+          void this.recycleSessionAdapter(id);
+        }, 150);
+        if (typeof timer.unref === "function") timer.unref();
       }
     };
 
@@ -610,40 +731,132 @@ export class SessionRegistry {
       }
     };
 
-    const adapter = factory({
-      id,
-      cwd,
-      terminalId,
-      config: this.config,
-      options,
-      internal,
-      onEvent: onAdapterEvent,
-      onFileEdited,
-    });
-
     const entry = {
       id,
       harness,
       cwd,
       terminalId,
-      adapter,
+      options: { ...options },
+      internal,
+      adapter: null,
+      adapterHooks: null,
       timeline,
       coalescer,
       subscribers,
-      deferredMessages: [],
+      deferredMessages: Array.isArray(deferredMessages) ? deferredMessages : [],
       broadcast,
       emitDeferredQueueUpdate,
+      onAdapterEvent,
+      onFileEdited,
       closing: false,
-      readyForLobby: false,
-      autoTitled: Boolean(timeline.meta.sessionName),
+      readyForLobby: Boolean(readyForLobby),
+      autoTitled: Boolean(autoTitled || timeline.meta.sessionName),
       autoTitleInFlight: false,
+      restorePromise: null,
+      restoreError: null,
+      pendingAdapterRecycle: Boolean(pendingAdapterRecycle),
     };
+
+    return entry;
+  }
+
+  #createBoundAdapter(entry, options, { restoring = false } = {}) {
+    const factory = this.adapters.get(entry.harness);
+    if (!factory) {
+      throw new Error(`Unsupported harness: ${entry.harness}`);
+    }
+    let firstReadyPending = Boolean(restoring);
+    const adapterHooks = {
+      onEvent: (rawEvent) => {
+        if (firstReadyPending && rawEvent?.type === "session_ready") {
+          firstReadyPending = false;
+          entry.onAdapterEvent({ ...rawEvent, _restoring: true });
+          return;
+        }
+        entry.onAdapterEvent(rawEvent);
+      },
+      onFileEdited: (info) => entry.onFileEdited(info),
+    };
+    const adapter = factory({
+      id: entry.id,
+      cwd: entry.cwd,
+      terminalId: entry.terminalId,
+      config: this.config,
+      options,
+      internal: entry.internal || {},
+      onEvent: (ev) => adapterHooks.onEvent(ev),
+      onFileEdited: (info) => adapterHooks.onFileEdited(info),
+    });
+    return { adapter, adapterHooks };
+  }
+
+  // internal is strictly for in-process adapter dependency injection (e.g., tests).
+  // Never pass network payload fields into internal.
+  async createSession(rawOptions = {}, internal = {}) {
+    const options = sanitizeSessionOptions(rawOptions);
+    const harness = options.harness || "pi";
+    const factory = this.adapters.get(harness);
+    if (!factory) {
+      throw new Error(`Unsupported harness: ${harness}`);
+    }
+
+    const id = options.id || `sess_${crypto.randomBytes(6).toString("hex")}`;
+    if (this.sessions.has(id)) {
+      throw new Error(`Session already exists: ${id}`);
+    }
+
+    const cwd = normalizeSessionCwd(options.cwd) || path.resolve(process.cwd());
+    const terminalId = typeof options.terminalId === "string" ? options.terminalId.trim() : "";
+    const initialSpace = options.space || null;
+    const initialSpaceName = options.spaceName || null;
+    const origin =
+      typeof internal.origin === "string" && internal.origin.trim()
+        ? internal.origin.trim()
+        : null;
+    const timeline = new SessionTimeline({
+      id,
+      harness,
+      cwd,
+      terminalId,
+      name: options.name || "",
+      isSubagent: Boolean(options.isSubagent),
+      parent: options.parent || null,
+      space: initialSpace,
+      spaceName: initialSpaceName,
+      paneId: options.paneId || null,
+      origin,
+      template: options.template || null,
+    });
+
+    const spaceLookup =
+      (initialSpace && !initialSpaceName) || (!initialSpace && initialSpaceName)
+        ? ensureHerdrSpace({
+            space: initialSpace,
+            spaceName: initialSpaceName,
+            folder: cwd,
+            config: this.config,
+          }).catch(() => ({ space: initialSpace, spaceName: initialSpaceName, created: false }))
+        : null;
+
+    const entry = this.#buildSessionEntry({
+      id,
+      harness,
+      cwd,
+      terminalId,
+      timeline,
+      options,
+      internal,
+      readyForLobby: false,
+    });
+    const { adapter, adapterHooks } = this.#createBoundAdapter(entry, options, { restoring: false });
+    entry.adapter = adapter;
+    entry.adapterHooks = adapterHooks;
 
     this.sessions.set(id, entry);
 
     try {
       await adapter.start();
-      coalescer.flush();
+      entry.coalescer.flush();
       if (
         spaceLookup &&
         timeline.meta.space === initialSpace &&
@@ -684,8 +897,8 @@ export class SessionRegistry {
               patch.spaceName = late.spaceName;
             }
             if (Object.keys(patch).length > 0) {
-              onAdapterEvent({ type: "state_update", ...patch });
-              coalescer.flush();
+              entry.onAdapterEvent({ type: "state_update", ...patch });
+              entry.coalescer.flush();
             }
           });
         }
@@ -697,9 +910,18 @@ export class SessionRegistry {
         ts: Date.now(),
         session: summary,
       });
+      if (this.mobileV2Clients.size > 0) {
+        for (const client of this.mobileV2Clients) {
+          if (client.closed) {
+            this.mobileV2Clients.delete(client);
+            continue;
+          }
+          client.mobileSync?.pushLobbyEvent("session_created", summary);
+        }
+      }
       return summary;
     } catch (err) {
-      coalescer.dispose();
+      entry.coalescer.dispose();
       this.sessions.delete(id);
       try {
         await adapter.close();
@@ -708,6 +930,269 @@ export class SessionRegistry {
       }
       throw err;
     }
+  }
+
+  adoptLiveSession(oldEntry, { scheduleRecycleOnIdle = false } = {}) {
+    if (!oldEntry || oldEntry.closing || this.sessions.has(oldEntry.id)) return null;
+    oldEntry.coalescer?.flush?.();
+    oldEntry.coalescer?.dispose?.();
+    oldEntry.subscribers?.clear?.();
+
+    const exported = oldEntry.timeline.exportState({ includeEventLog: true });
+    const meta = exported.meta || {};
+    const timeline = new SessionTimeline({
+      id: oldEntry.id,
+      harness: oldEntry.harness,
+      cwd: oldEntry.cwd,
+      terminalId: oldEntry.terminalId || "",
+      name: meta.sessionName || "",
+      isSubagent: Boolean(meta.isSubagent),
+      parent: meta.parent || null,
+      space: meta.space || null,
+      spaceName: meta.spaceName || null,
+      paneId: meta.paneId || null,
+      origin: meta.origin || null,
+      template: meta.template || null,
+    });
+    timeline.restoreState(exported);
+
+    const entry = this.#buildSessionEntry({
+      id: oldEntry.id,
+      harness: oldEntry.harness,
+      cwd: oldEntry.cwd,
+      terminalId: oldEntry.terminalId || "",
+      timeline,
+      options: oldEntry.options || {},
+      internal: oldEntry.internal || {},
+      deferredMessages: Array.isArray(oldEntry.deferredMessages) ? [...oldEntry.deferredMessages] : [],
+      autoTitled: Boolean(oldEntry.autoTitled),
+      readyForLobby: true,
+      pendingAdapterRecycle: Boolean(scheduleRecycleOnIdle),
+    });
+
+    entry.adapter = oldEntry.adapter;
+    entry.adapterHooks = oldEntry.adapterHooks || null;
+    if (entry.adapterHooks) {
+      entry.adapterHooks.onEvent = entry.onAdapterEvent;
+      entry.adapterHooks.onFileEdited = entry.onFileEdited;
+    }
+    if (entry.adapter) {
+      entry.adapter.onEvent = entry.onAdapterEvent;
+      entry.adapter.onFileEdited = entry.onFileEdited;
+      if ("config" in entry.adapter) entry.adapter.config = this.config;
+    }
+
+    this.sessions.set(entry.id, entry);
+    return entry;
+  }
+
+  restoreSessionFromCheckpoint(checkpoint, { closeOldAdapter = null, internal = {} } = {}) {
+    if (!checkpoint?.id || this.sessions.has(checkpoint.id)) return null;
+    const harness = checkpoint.harness || checkpoint.options?.harness || "pi";
+    if (!this.adapters.has(harness)) return null;
+
+    const meta = checkpoint.timeline?.meta || {};
+    const cwd = normalizeSessionCwd(checkpoint.cwd || meta.cwd) || path.resolve(process.cwd());
+    const terminalId = typeof checkpoint.terminalId === "string" ? checkpoint.terminalId.trim() : "";
+
+    const timeline = new SessionTimeline({
+      id: checkpoint.id,
+      harness,
+      cwd,
+      terminalId,
+      name: meta.sessionName || "",
+      isSubagent: Boolean(meta.isSubagent),
+      parent: meta.parent || null,
+      space: meta.space || null,
+      spaceName: meta.spaceName || null,
+      paneId: meta.paneId || null,
+      origin: checkpoint.origin ?? meta.origin ?? null,
+      template: meta.template || null,
+    });
+    if (checkpoint.timeline) {
+      timeline.restoreState(checkpoint.timeline);
+    }
+    // Restored sessions are idle until an explicit new turn starts.
+    timeline.meta.streaming = false;
+    timeline.meta.compacting = false;
+    timeline.meta.pendingRequests = [];
+    if (timeline.meta.status === "working" || timeline.meta.status === "starting" || timeline.meta.status === "blocked") {
+      timeline.meta.status = "idle";
+    }
+
+    const entry = this.#buildSessionEntry({
+      id: checkpoint.id,
+      harness,
+      cwd,
+      terminalId,
+      timeline,
+      options: checkpoint.options || {},
+      internal,
+      deferredMessages: Array.isArray(checkpoint.deferredMessages)
+        ? structuredClone(checkpoint.deferredMessages)
+        : [],
+      autoTitled: Boolean(checkpoint.autoTitled),
+      readyForLobby: true,
+    });
+
+    this.sessions.set(entry.id, entry);
+
+    const startRestoredAdapter = async () => {
+      try {
+        if (typeof closeOldAdapter === "function") {
+          try {
+            await closeOldAdapter();
+          } catch {
+            // Ignore close error on superseded adapter.
+          }
+        }
+        if (entry.closing) return { ok: false, cancelled: true };
+
+        const resumeOpts = this.buildResumeOptions(checkpoint, { allowResumePointer: true });
+        const hadResumePointer = Boolean(resumeOpts.sessionFile || resumeOpts.conversationId);
+        let bound = this.#createBoundAdapter(entry, resumeOpts, { restoring: true });
+        try {
+          await bound.adapter.start();
+        } catch (err) {
+          try {
+            await bound.adapter.close();
+          } catch {
+            // Ignore cleanup failure after failed resume.
+          }
+          const turnCount = Number(meta.turnCount) || 0;
+          if (!hadResumePointer || turnCount > 0 || entry.closing) {
+            throw err;
+          }
+          // 0-turn sessions may not have been persisted by ACP/pi yet; start clean with same options.
+          const freshOpts = this.buildResumeOptions(checkpoint, { allowResumePointer: false });
+          bound = this.#createBoundAdapter(entry, freshOpts, { restoring: true });
+          await bound.adapter.start();
+        }
+
+        if (entry.closing) {
+          try {
+            await bound.adapter.close();
+          } catch {
+            // Ignore close error.
+          }
+          return { ok: false, cancelled: true };
+        }
+
+        entry.adapter = bound.adapter;
+        entry.adapterHooks = bound.adapterHooks;
+        entry.restoreError = null;
+        entry.coalescer.flush();
+        return { ok: true, id: entry.id };
+      } catch (err) {
+        entry.restoreError = err instanceof Error ? err : new Error(String(err));
+        if (!entry.closing) {
+          entry.onAdapterEvent({
+            type: "notice",
+            level: "warning",
+            source: "daemon",
+            message: `Session reload failed to reattach backend: ${entry.restoreError.message}`,
+          });
+          entry.coalescer.flush();
+        }
+        return { ok: false, id: entry.id, error: entry.restoreError.message };
+      } finally {
+        entry.restorePromise = null;
+      }
+    };
+
+    entry.restorePromise = startRestoredAdapter();
+    return entry;
+  }
+
+  async recycleSessionAdapter(sessionId) {
+    const entry = this.sessions.get(sessionId);
+    if (!entry || entry.closing || entry.restorePromise) return false;
+    if (
+      entry.timeline.meta.streaming ||
+      entry.timeline.meta.pendingRequests.length > 0 ||
+      entry.deferredMessages.length > 0 ||
+      entry.options?.noSession === true
+    ) {
+      return false;
+    }
+
+    const oldAdapter = entry.adapter;
+    const oldHooks = entry.adapterHooks;
+    const checkpoint = this.exportSessionCheckpoint(entry, { includeEventLog: true });
+    entry.adapter = null;
+    entry.adapterHooks = null;
+    if (oldHooks) {
+      oldHooks.onEvent = () => {};
+      oldHooks.onFileEdited = () => {};
+    }
+    if (oldAdapter) {
+      oldAdapter.onEvent = () => {};
+      oldAdapter.onFileEdited = () => {};
+    }
+
+    const recyclePromise = (async () => {
+      try {
+        if (oldAdapter) {
+          try {
+            await oldAdapter.close();
+          } catch {
+            // Ignore close failure on old adapter.
+          }
+        }
+        if (entry.closing) return false;
+
+        const resumeOpts = this.buildResumeOptions(checkpoint, { allowResumePointer: true });
+        const hadResumePointer = Boolean(resumeOpts.sessionFile || resumeOpts.conversationId);
+        let bound = this.#createBoundAdapter(entry, resumeOpts, { restoring: true });
+        try {
+          await bound.adapter.start();
+        } catch (err) {
+          try {
+            await bound.adapter.close();
+          } catch {
+            // Ignore cleanup failure.
+          }
+          const turnCount = Number(entry.timeline.meta.turnCount) || 0;
+          if (!hadResumePointer || turnCount > 0 || entry.closing) {
+            throw err;
+          }
+          const freshOpts = this.buildResumeOptions(checkpoint, { allowResumePointer: false });
+          bound = this.#createBoundAdapter(entry, freshOpts, { restoring: true });
+          await bound.adapter.start();
+        }
+
+        if (entry.closing) {
+          try {
+            await bound.adapter.close();
+          } catch {
+            // Ignore close failure.
+          }
+          return false;
+        }
+        entry.adapter = bound.adapter;
+        entry.adapterHooks = bound.adapterHooks;
+        entry.restoreError = null;
+        entry.coalescer.flush();
+        return true;
+      } catch (err) {
+        entry.restoreError = err instanceof Error ? err : new Error(String(err));
+        if (!entry.closing) {
+          entry.onAdapterEvent({
+            type: "notice",
+            level: "warning",
+            source: "daemon",
+            message: `Deferred session reload failed: ${entry.restoreError.message}`,
+          });
+          entry.coalescer.flush();
+        }
+        return false;
+      } finally {
+        entry.restorePromise = null;
+      }
+    })();
+
+    entry.restorePromise = recyclePromise;
+    return recyclePromise;
   }
 
   subscribe(sessionId, client, sinceSeq = null, options = {}) {
@@ -726,6 +1211,7 @@ export class SessionRegistry {
 
   unsubscribeAll(client) {
     this.lobbySubscribers.delete(client);
+    this.mobileV2Clients.delete(client);
     for (const entry of this.sessions.values()) {
       entry.subscribers.delete(client);
     }
@@ -734,6 +1220,17 @@ export class SessionRegistry {
   async runAction(sessionId, action, payload = {}) {
     const entry = this.sessions.get(sessionId);
     if (!entry) throw new Error(`Session not found: ${sessionId}`);
+    if (action !== "close" && action !== "close_session" && action !== "set_space") {
+      if (entry.restorePromise) {
+        await entry.restorePromise;
+      }
+      if (entry.closing || !this.sessions.has(sessionId)) {
+        throw new Error(`Session closed: ${sessionId}`);
+      }
+      if (!entry.adapter) {
+        throw entry.restoreError || new Error(`Session backend unavailable: ${sessionId}`);
+      }
+    }
     const adapter = entry.adapter;
 
     switch (action) {
@@ -921,7 +1418,7 @@ export class SessionRegistry {
     }
   }
 
-  async closeSession(sessionId) {
+  async closeSession(sessionId, { silent = false } = {}) {
     const entry = this.sessions.get(sessionId);
     if (!entry || entry.closing) return false;
     entry.closing = true;
@@ -930,32 +1427,51 @@ export class SessionRegistry {
     this.sessions.delete(sessionId);
 
     const childIds = [];
-    for (const [cid, child] of this.sessions.entries()) {
-      if (!child.closing && child.timeline?.meta?.parent === sessionId) {
-        childIds.push(cid);
+    if (!silent) {
+      for (const [cid, child] of this.sessions.entries()) {
+        if (!child.closing && child.timeline?.meta?.parent === sessionId) {
+          childIds.push(cid);
+        }
       }
     }
 
     try {
-      await entry.adapter.close();
+      if (entry.restorePromise) {
+        await entry.restorePromise.catch(() => {});
+      }
+      if (entry.adapter) {
+        await entry.adapter.close();
+      }
     } finally {
-      const closedEvent = entry.timeline.apply(makeEvent(sessionId, "session_closed", {}));
-      entry.broadcast({ type: "event", event: closedEvent });
-      this.broadcastLobby({
-        kind: "session_closed",
-        ts: closedEvent.ts ?? Date.now(),
-        session: entry.timeline.getSummary(),
-      });
+      if (!silent) {
+        const closedEvent = entry.timeline.apply(makeEvent(sessionId, "session_closed", {}));
+        const closedSummary = entry.timeline.getSummary();
+        entry.broadcast({ type: "event", event: closedEvent });
+        this.broadcastLobby({
+          kind: "session_closed",
+          ts: closedEvent.ts ?? Date.now(),
+          session: closedSummary,
+        });
+        if (this.mobileV2Clients.size > 0) {
+          for (const client of this.mobileV2Clients) {
+            if (client.closed) {
+              this.mobileV2Clients.delete(client);
+              continue;
+            }
+            client.mobileSync?.pushLobbyEvent("session_closed", closedSummary);
+          }
+        }
+      }
       entry.subscribers.clear();
     }
     if (childIds.length > 0) {
-      await Promise.allSettled(childIds.map((cid) => this.closeSession(cid)));
+      await Promise.allSettled(childIds.map((cid) => this.closeSession(cid, { silent })));
     }
     return true;
   }
 
-  async closeAll() {
+  async closeAll({ silent = false } = {}) {
     const ids = Array.from(this.sessions.keys());
-    await Promise.allSettled(ids.map((id) => this.closeSession(id)));
+    await Promise.allSettled(ids.map((id) => this.closeSession(id, { silent })));
   }
 }

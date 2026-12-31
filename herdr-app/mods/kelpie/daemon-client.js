@@ -233,6 +233,9 @@ export class DaemonClient {
       closed: false,
       disconnectBegun: false,
       reconnectHandled: false,
+      reloading: false,
+      reloadReason: "",
+      reloadRetryMs: 150,
       reason: "",
       retryDelayMs: null,
       retryInfo: null,
@@ -281,12 +284,21 @@ export class DaemonClient {
       return null;
     }
 
-    const { delayMs } = this.#claimNextRetry();
+    const isPlannedReload = Boolean(conn?.reloading);
+    if (isPlannedReload) {
+      this.lastDaemonLaunchAt = 0;
+    }
+    const { delayMs } = isPlannedReload
+      ? { delayMs: normalizeMs(conn.reloadRetryMs, 150) }
+      : this.#claimNextRetry();
+    if (isPlannedReload) {
+      this.retryAttempt = Math.max(1, this.retryAttempt);
+    }
     this.status = "disconnected";
-    this.phase = "reconnecting";
+    this.phase = isPlannedReload ? "reloading" : "reconnecting";
     this.reconnecting = true;
     this.nextRetryMs = delayMs;
-    this.lastError = reason;
+    this.lastError = isPlannedReload ? conn.reloadReason || "Daemon reloading" : reason;
     this.lastDisconnectAt = Date.now();
     const info = this.getConnectionState(true);
     if (conn) {
@@ -312,8 +324,9 @@ export class DaemonClient {
     this.connecting = true;
     this.#cancelReconnect();
     const isReconnecting = this.hasConnectedOnce || this.retryAttempt > 0;
+    const wasReloading = this.phase === "reloading";
     this.status = "connecting";
-    this.phase = isReconnecting ? "reconnecting" : "connecting";
+    this.phase = wasReloading ? "reloading" : isReconnecting ? "reconnecting" : "connecting";
     this.reconnecting = isReconnecting;
     this.nextRetryMs = null;
     this.onStatus?.("connecting", isReconnecting ? this.lastError : "", this.getConnectionState());
@@ -507,6 +520,13 @@ export class DaemonClient {
         if (parsed.ok) p.resolve(parsed.data);
         else p.reject(new Error(parsed.error || "Daemon request failed"));
       }
+    } else if (parsed.type === "reloading") {
+      conn.reloading = true;
+      conn.reloadReason =
+        typeof parsed.reason === "string" && parsed.reason.trim()
+          ? parsed.reason.trim()
+          : "Daemon reloading";
+      conn.reloadRetryMs = normalizeMs(parsed.retryAfterMs, 150);
     } else if (parsed.type === "event" && parsed.event) {
       this.onEvent?.(parsed.event);
     }

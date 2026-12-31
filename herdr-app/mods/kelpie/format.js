@@ -192,6 +192,7 @@ export function harnessDisplayName(harness) {
   const h = String(harness || "").trim().toLowerCase();
   if (h === "pi") return "Kelpie-Pi";
   if (h === "agy") return "Kelpie-Agy";
+  if (h === "opencode") return "Kelpie-OpenCode";
   return "Kelpie";
 }
 
@@ -199,6 +200,7 @@ export function harnessAccentColor(harness, t) {
   const h = String(harness || "").trim().toLowerCase();
   if (h === "pi") return t.ansi4 || TOKYO_NIGHT.blue;
   if (h === "agy") return t.ansi5 || TOKYO_NIGHT.mauve;
+  if (h === "opencode") return t.teal || t.ansi2 || TOKYO_NIGHT.teal;
   return t.accent || TOKYO_NIGHT.blue;
 }
 
@@ -745,10 +747,10 @@ export function parseMarkdownSegments(text) {
   return segments;
 }
 
-const RASTER_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|heif|avif|tiff?)$/i;
 const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|mkv|avi|m4v)$/i;
 const AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|aac|ogg|opus|flac)$/i;
-const MEDIA_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|heif|mp4|webm|mov|mkv|avi|m4v|mp3|wav|m4a|aac|ogg|opus|flac)$/i;
+const MEDIA_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|heif|avif|tiff?|mp4|webm|mov|mkv|avi|m4v|mp3|wav|m4a|aac|ogg|opus|flac)$/i;
 const KNOWN_EXT_RE = /\.(?:[cm]?[jt]sx?|jsonc?|mjs|cjs|py|rs|go|rb|java|kt|c|h|cc|cpp|hpp|cs|sh|ps1|psm1|bat|cmd|toml|ya?ml|ini|cfg|conf|xml|html?|css|scss|less|md|org|txt|sql|lua|vim|el|nix|zig|swift|dart|vue|svelte|graphql|proto|lock|jsonl|csv|png|jpe?g|gif|webp|bmp|svg|ico|heic|heif|mp4|webm|mov|mkv|avi|m4v|mp3|wav|m4a|aac|ogg|opus|flac)$/i;
 
 const RAW_ABS_PATH_PART =
@@ -766,13 +768,12 @@ export function isMediaFilePath(filePath) {
 
 export function getMediaKind(input) {
   const s = String(input || "").trim().toLowerCase();
-  if (!s || s === "image/svg+xml") return null;
+  if (!s) return null;
   if (s.startsWith("image/")) return "image";
   if (s.startsWith("video/")) return "video";
   if (s.startsWith("audio/")) return "audio";
   const { path: base } = stripLineCol(s.split(/[?#]/)[0]);
-  if (/\.svg$/i.test(base)) return null;
-  if (RASTER_IMAGE_EXT_RE.test(base)) return "image";
+  if (IMAGE_EXT_RE.test(base)) return "image";
   if (VIDEO_EXT_RE.test(base)) return "video";
   if (AUDIO_EXT_RE.test(base)) return "audio";
   return null;
@@ -789,7 +790,7 @@ export function formatBytes(bytes) {
 export function getMediaExtBadge(filePath, mimeType = "") {
   const cleanPath = stripLineCol(String(filePath || "").split(/[?#]/)[0]).path;
   const dot = cleanPath.lastIndexOf(".");
-  if (dot !== -1 && dot > cleanPath.lastIndexOf("/")) {
+  if (dot !== -1 && dot > Math.max(cleanPath.lastIndexOf("/"), cleanPath.lastIndexOf("\\"))) {
     const ext = cleanPath.slice(dot + 1).replace(/[^A-Za-z0-9]/g, "").toUpperCase();
     if (ext && ext.length <= 5) return ext === "JPEG" ? "JPG" : ext;
   }
@@ -800,6 +801,7 @@ export function getMediaExtBadge(filePath, mimeType = "") {
     "image/webp": "WEBP",
     "image/gif": "GIF",
     "image/bmp": "BMP",
+    "image/svg+xml": "SVG",
     "video/mp4": "MP4",
     "video/webm": "WEBM",
     "video/quicktime": "MOV",
@@ -1228,18 +1230,65 @@ export function estimateWrappedLines(text, maxCharsPerLine) {
 }
 
 export function estimateMarkdownHeight(mdText, contentWidthPx, fontSize) {
-  const charsPerLine = Math.max(28, Math.floor((contentWidthPx - 24) / (fontSize * 0.52)));
-  let h = 8;
-  for (const raw of String(mdText || "").split("\n")) {
-    const trimmed = raw.trim();
-    if (!trimmed) h += 10;
-    else if (/^#{1,6}\s/.test(trimmed)) h += Math.ceil(fontSize * 2.1);
-    else if (/^[-*+]\s|^\d+\.\s/.test(trimmed)) {
-      h += Math.max(1, Math.ceil(trimmed.length / Math.max(24, charsPerLine - 4))) * Math.ceil(fontSize * 1.5) + 3;
+  const usableW = Math.max(120, contentWidthPx - 6);
+  const charsPerLine = Math.max(24, Math.floor(usableW / (fontSize * 0.54)));
+  const lines = String(mdText || "").split("\n");
+  let h = 6;
+  let prevWasBlank = true;
+  let prevWasTable = false;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      h += prevWasBlank ? 6 : 10;
+      prevWasBlank = true;
+      prevWasTable = false;
+      continue;
+    }
+    if (/^#{1,6}\s/.test(trimmed)) {
+      const level = trimmed.match(/^(#+)/)[1].length;
+      const scale = level === 1 ? 2.4 : level === 2 ? 2.2 : 1.95;
+      h += Math.ceil(fontSize * scale) + (prevWasBlank ? 2 : 6);
+      prevWasTable = false;
+    } else if (/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/.test(trimmed)) {
+      // Table separator line renders as a border, not a full text row.
+      h += 2;
+      prevWasTable = true;
+    } else if (/^\|.*\|\s*$/.test(trimmed)) {
+      const cellCount = Math.max(1, trimmed.split("|").length - 2);
+      const cellChars = Math.max(10, Math.floor(charsPerLine / Math.min(cellCount, 5)));
+      const cells = trimmed.slice(1, -1).split("|");
+      let maxCellLines = 1;
+      for (let c = 0; c < cells.length; c++) {
+        const len = cells[c].trim().length;
+        if (len > 0) {
+          const cl = Math.ceil(len / cellChars);
+          if (cl > maxCellLines) maxCellLines = cl;
+        }
+      }
+      h += maxCellLines * Math.ceil(fontSize * 1.48) + 10;
+      prevWasTable = true;
+    } else if (/^[-*+]\s|^\d+\.\s/.test(trimmed)) {
+      h +=
+        Math.max(1, Math.ceil(trimmed.length / Math.max(20, charsPerLine - 4))) *
+          Math.ceil(fontSize * 1.5) +
+        4;
+      prevWasTable = false;
     } else if (/^>/.test(trimmed)) {
-      h += Math.max(1, Math.ceil(trimmed.length / Math.max(24, charsPerLine - 3))) * Math.ceil(fontSize * 1.5) + 4;
-    } else if (/^[-*_]{3,}$/.test(trimmed)) h += 14;
-    else h += Math.max(1, Math.ceil(trimmed.length / charsPerLine)) * Math.ceil(fontSize * 1.48);
+      h +=
+        Math.max(1, Math.ceil(trimmed.length / Math.max(20, charsPerLine - 3))) *
+          Math.ceil(fontSize * 1.5) +
+        5;
+      prevWasTable = false;
+    } else if (/^[-*_]{3,}$/.test(trimmed)) {
+      h += 16;
+      prevWasTable = false;
+    } else {
+      const lineCount = Math.max(1, Math.ceil(trimmed.length / charsPerLine));
+      const blockGap = !prevWasBlank && prevWasTable ? 8 : 0;
+      h += lineCount * Math.ceil(fontSize * 1.5) + blockGap;
+      prevWasTable = false;
+    }
+    prevWasBlank = false;
   }
   return Math.max(28, h + 6);
 }
@@ -1342,8 +1391,8 @@ function pushUserBubbleAndMedia(rows, item, displayText, ctx) {
   if (displayText.trim() || mediaEntries.length === 0) {
     const lines = estimateWrappedLines(displayText, ctx.proseChars);
     const height = Math.max(
-      36,
-      18 + lines * Math.ceil(ctx.fontSize * 1.45) + (item.delivery && item.delivery !== "prompt" ? 16 : 0)
+      40,
+      22 + lines * Math.ceil(ctx.fontSize * 1.45) + (item.delivery && item.delivery !== "prompt" ? 16 : 0)
     );
     rows.push({
       key: `user:${item.id}`,
@@ -1754,7 +1803,7 @@ export function buildFlatRows(items, opts = {}) {
   const widthPx = opts.widthPx ?? 760;
   const fontSize = opts.fontSize ?? 13;
   const monoSize = opts.monoSize ?? 12;
-  const contentW = Math.max(260, widthPx - 32);
+  const contentW = Math.max(260, widthPx - 38);
   const ctx = {
     cwd: opts.cwd ?? "",
     homeDir: opts.homeDir ?? "",
