@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   DEFAULT_CAPABILITIES,
   computeCacheHitRate,
@@ -5,6 +6,10 @@ import {
   createEmptyUsage,
   normalizeCapabilities,
 } from "./protocol.mjs";
+
+function createTimelineEpoch() {
+  return crypto.randomBytes(6).toString("hex");
+}
 
 const MAX_EVENT_LOG = 6000;
 const EVENT_LOG_RECENT_UNCOMPACTED = 200;
@@ -328,11 +333,12 @@ function pushUserItemReconcilingSkill(items, userItem) {
           merged.media = prev.media;
         }
         items[items.length - 1] = merged;
-        return;
+        return prev.id || null;
       }
     }
   }
   items.push(userItem);
+  return null;
 }
 
 export class SessionTimeline {
@@ -383,12 +389,16 @@ export class SessionTimeline {
       commands: [],
       startupContext: null,
       pendingRequests: [],
+      draft: null,
       createdAt: now,
       updatedAt: now,
     };
     this.seq = 0;
+    this.timelineEpoch = createTimelineEpoch();
     this.items = [];
     this.eventLog = [];
+    this.itemIds = new Set();
+    this.remappedMessageIds = new Map();
     this.assistantById = new Map();
     this.toolById = new Map();
     this.activeAssistantId = null;
@@ -450,6 +460,8 @@ export class SessionTimeline {
         }
         if (Array.isArray(event.history) && event.history.length > 0 && this.items.length === 0) {
           this.#hydrateHistory(event.history);
+          this.timelineEpoch = createTimelineEpoch();
+          event.historyHydrated = true;
         }
         if (event.usage) {
           if (isRestoring) this.#mergeUsageNonZero(event.usage);
@@ -541,13 +553,16 @@ export class SessionTimeline {
         this.meta.status = nextStatus;
         this.meta.idleSince = nextStatus === "idle" ? ts : null;
         this.activeAssistantId = null;
+        this.remappedMessageIds.clear();
         if (event.usage) this.#mergeUsage(event.usage);
         break;
       }
 
       case "user_message": {
+        const userId = this.#allocateUniqueId(event.messageId || `user-${this.seq}`);
+        if (userId !== event.messageId) event.messageId = userId;
         const userItem = {
-          id: event.messageId || `user-${this.seq}`,
+          id: userId,
           role: "user",
           text: event.text ?? "",
           delivery: event.delivery ?? "prompt",
@@ -559,13 +574,17 @@ export class SessionTimeline {
         if (event.images !== undefined) {
           userItem.images = event.images;
         }
-        pushUserItemReconcilingSkill(this.items, userItem);
+        const replacedId = pushUserItemReconcilingSkill(this.items, userItem);
+        if (replacedId) this.itemIds.delete(replacedId);
+        this.itemIds.add(userId);
         break;
       }
 
       case "message_start": {
         if (event.role === "assistant") {
-          const item = this.#ensureAssistant(event.messageId, event.ts);
+          const resolvedId = this.#resolveAssistantId(event.messageId);
+          event.messageId = resolvedId;
+          const item = this.#ensureAssistant(resolvedId, event.ts);
           if (event.model) item.model = event.model;
         } else if (event.role === "user") {
           const existing = event.messageId
@@ -573,62 +592,89 @@ export class SessionTimeline {
             : null;
           const hasMedia = Array.isArray(event.media) && event.media.length > 0;
           if (!existing && (typeof event.text === "string" || hasMedia)) {
+            const userId = this.#allocateUniqueId(event.messageId || `user-${this.seq}`);
+            if (userId !== event.messageId) event.messageId = userId;
             const userItem = {
-              id: event.messageId || `user-${this.seq}`,
+              id: userId,
               role: "user",
               text: event.text ?? "",
               ts: event.ts,
             };
             if (hasMedia) userItem.media = event.media;
-            pushUserItemReconcilingSkill(this.items, userItem);
+            const replacedId = pushUserItemReconcilingSkill(this.items, userItem);
+            if (replacedId) this.itemIds.delete(replacedId);
+            this.itemIds.add(userId);
           }
         }
         break;
       }
 
       case "text_delta": {
-        const item = this.#ensureAssistant(event.messageId, event.ts);
+        const resolvedId = this.#resolveAssistantId(event.messageId);
+        event.messageId = resolvedId;
+        const item = this.#ensureAssistant(resolvedId, event.ts);
         const idx = Number.isInteger(event.contentIndex) ? event.contentIndex : 0;
         const block = this.#ensureBlock(item, idx, "text");
         block.text += event.delta ?? "";
-        let textCount = 0;
-        for (let i = 0; i < item.blocks.length; i++) {
-          if (item.blocks[i]?.type === "text") textCount += 1;
-        }
-        if (textCount === 1) {
+        if (item.blocks.length === 1) {
           item.text = block.text;
         } else {
-          item.text = item.blocks
-            .filter((b) => b.type === "text")
-            .map((b) => b.text)
-            .join("");
+          let textCount = 0;
+          for (let i = 0; i < item.blocks.length; i++) {
+            if (item.blocks[i]?.type === "text") textCount += 1;
+          }
+          if (textCount === 1) {
+            item.text = block.text;
+          } else {
+            let joined = "";
+            for (let i = 0; i < item.blocks.length; i++) {
+              const b = item.blocks[i];
+              if (b?.type === "text") joined += b.text;
+            }
+            item.text = joined;
+          }
         }
         break;
       }
 
       case "thinking_delta": {
-        const item = this.#ensureAssistant(event.messageId, event.ts);
+        const resolvedId = this.#resolveAssistantId(event.messageId);
+        event.messageId = resolvedId;
+        const item = this.#ensureAssistant(resolvedId, event.ts);
         const idx = Number.isInteger(event.contentIndex) ? event.contentIndex : 0;
         const block = this.#ensureBlock(item, idx, "thinking");
         block.text += event.delta ?? "";
-        let thinkingCount = 0;
-        for (let i = 0; i < item.blocks.length; i++) {
-          if (item.blocks[i]?.type === "thinking") thinkingCount += 1;
-        }
-        if (thinkingCount === 1) {
+        if (item.blocks.length === 1) {
           item.thinking = block.text;
         } else {
-          item.thinking = item.blocks
-            .filter((b) => b.type === "thinking")
-            .map((b) => b.text)
-            .join("\n");
+          let thinkingCount = 0;
+          for (let i = 0; i < item.blocks.length; i++) {
+            if (item.blocks[i]?.type === "thinking") thinkingCount += 1;
+          }
+          if (thinkingCount === 1) {
+            item.thinking = block.text;
+          } else {
+            let joined = "";
+            let first = true;
+            for (let i = 0; i < item.blocks.length; i++) {
+              const b = item.blocks[i];
+              if (b?.type !== "thinking") continue;
+              if (!first) joined += "\n";
+              joined += b.text;
+              first = false;
+            }
+            item.thinking = joined;
+          }
         }
         break;
       }
 
       case "message_end": {
         if (event.role === "assistant") {
-          const item = this.#ensureAssistant(event.messageId, event.ts);
+          const rawMessageId = event.messageId;
+          const resolvedId = this.#resolveAssistantId(rawMessageId);
+          event.messageId = resolvedId;
+          const item = this.#ensureAssistant(resolvedId, event.ts);
           item.done = true;
           item.stopReason = event.stopReason ?? item.stopReason ?? null;
           if (Array.isArray(event.blocks)) {
@@ -661,6 +707,9 @@ export class SessionTimeline {
           if (event.errorMessage) item.errorMessage = event.errorMessage;
           if (event.usage) this.#mergeUsage(event.usage);
           this.activeAssistantId = null;
+          if (rawMessageId && this.remappedMessageIds.get(rawMessageId) === resolvedId) {
+            this.remappedMessageIds.delete(rawMessageId);
+          }
         }
         break;
       }
@@ -761,8 +810,10 @@ export class SessionTimeline {
       }
 
       case "notice": {
+        const noticeId = this.#allocateUniqueId(`notice-${this.seq}`);
+        this.itemIds.add(noticeId);
         this.items.push({
-          id: `notice-${this.seq}`,
+          id: noticeId,
           role: "notice",
           level: event.level || "info",
           text: event.message || event.text || "",
@@ -773,8 +824,10 @@ export class SessionTimeline {
       }
 
       case "error": {
+        const errorId = this.#allocateUniqueId(`error-${this.seq}`);
+        this.itemIds.add(errorId);
         this.items.push({
-          id: `error-${this.seq}`,
+          id: errorId,
           role: "error",
           text: event.message || event.error || "Unknown error",
           source: event.source || null,
@@ -851,20 +904,32 @@ export class SessionTimeline {
     this.eventLog = compacted;
   }
 
+  #extractItemPreviewText(item) {
+    if (!item || typeof item !== "object") return "";
+    let raw = typeof item.text === "string" ? item.text : "";
+    if (!raw.trim() && Array.isArray(item.blocks)) {
+      raw = item.blocks
+        .filter((b) => b?.type === "text" && typeof b.text === "string")
+        .map((b) => b.text)
+        .join(" ");
+    }
+    const compact = raw.replace(/\s+/g, " ").trim();
+    if (!compact) return "";
+    return compact.length > 140 ? `${compact.slice(0, 139)}…` : compact;
+  }
+
   #computeLastPreview() {
     for (let i = this.items.length - 1; i >= 0; i--) {
       const item = this.items[i];
-      if (!item || (item.role !== "assistant" && item.role !== "user")) continue;
-      let raw = typeof item.text === "string" ? item.text : "";
-      if (!raw.trim() && Array.isArray(item.blocks)) {
-        raw = item.blocks
-          .filter((b) => b?.type === "text" && typeof b.text === "string")
-          .map((b) => b.text)
-          .join(" ");
-      }
-      const compact = raw.replace(/\s+/g, " ").trim();
-      if (!compact) continue;
-      return compact.length > 140 ? `${compact.slice(0, 139)}…` : compact;
+      if (!item || item.role !== "assistant") continue;
+      const preview = this.#extractItemPreviewText(item);
+      if (preview) return preview;
+    }
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      const item = this.items[i];
+      if (!item || item.role !== "user") continue;
+      const preview = this.#extractItemPreviewText(item);
+      if (preview) return preview;
     }
     return "";
   }
@@ -912,6 +977,7 @@ export class SessionTimeline {
     return {
       ...this.meta,
       seq: this.seq,
+      timelineEpoch: this.timelineEpoch,
       timelineCount: this.items.length,
       lastPreview: this.#computeLastPreview(),
     };
@@ -946,7 +1012,9 @@ export class SessionTimeline {
       items: mobile ? slice.map((it) => projectItemForMobile(it)) : slice,
       hasOlder: start > 0,
       oldestId: slice.length > 0 ? slice[0].id : null,
+      latestId: slice.length > 0 ? slice[slice.length - 1].id : null,
       total,
+      timelineEpoch: this.timelineEpoch,
     };
   }
 
@@ -1031,6 +1099,7 @@ export class SessionTimeline {
       usage: this.meta.usage,
       nativeSessionId: this.meta.nativeSessionId,
       sessionFile: this.meta.sessionFile,
+      draft: this.meta.draft,
       turnCount: this.meta.turnCount,
       createdAt: this.meta.createdAt,
       updatedAt: this.meta.updatedAt,
@@ -1043,6 +1112,7 @@ export class SessionTimeline {
       return {
         mode: "delta",
         session: this.getSummary(),
+        draft: this.meta.draft,
         events: this.getDeltaEvents(sinceSeq),
         seq: this.seq,
       };
@@ -1051,6 +1121,7 @@ export class SessionTimeline {
     const base = {
       mode: "full",
       session: this.getSummary(),
+      draft: this.meta.draft,
       timeline: this.items,
       seq: this.seq,
     };
@@ -1060,9 +1131,44 @@ export class SessionTimeline {
     return base;
   }
 
+  #allocateUniqueId(baseId) {
+    const clean = typeof baseId === "string" && baseId.trim() ? baseId.trim() : `item-${this.seq}`;
+    if (!this.itemIds.has(clean)) return clean;
+    let candidate = `${clean}-s${this.seq}`;
+    let n = 1;
+    while (this.itemIds.has(candidate)) {
+      candidate = `${clean}-s${this.seq}-${n++}`;
+    }
+    return candidate;
+  }
+
+  #resolveAssistantId(rawMessageId) {
+    if (typeof rawMessageId === "string" && rawMessageId.trim()) {
+      const clean = rawMessageId.trim();
+      if (this.remappedMessageIds.has(clean)) {
+        return this.remappedMessageIds.get(clean);
+      }
+      const existingAst = this.assistantById.get(clean);
+      if ((existingAst && existingAst.done) || (!existingAst && this.itemIds.has(clean))) {
+        const fresh = this.#allocateUniqueId(clean);
+        this.remappedMessageIds.set(clean, fresh);
+        return fresh;
+      }
+      return clean;
+    }
+    if (this.activeAssistantId) {
+      const active = this.assistantById.get(this.activeAssistantId);
+      if (active && !active.done) return this.activeAssistantId;
+    }
+    return this.#allocateUniqueId(`assistant-${this.seq}`);
+  }
+
   #resetState() {
+    this.timelineEpoch = createTimelineEpoch();
     this.items = [];
     this.eventLog = [];
+    this.itemIds.clear();
+    this.remappedMessageIds.clear();
     this.assistantById.clear();
     this.toolById.clear();
     this.activeAssistantId = null;
@@ -1070,6 +1176,7 @@ export class SessionTimeline {
     this.meta.queue = { steering: [], followUp: [] };
     this.meta.streaming = false;
     this.meta.compacting = false;
+    this.meta.draft = null;
     this.meta.usage = createEmptyUsage();
   }
 
@@ -1093,13 +1200,14 @@ export class SessionTimeline {
         ts: event.ts,
       };
       this.toolById.set(id, item);
+      this.itemIds.add(id);
       this.items.push(item);
     }
     return item;
   }
 
   #ensureAssistant(messageId, ts) {
-    const id = messageId || this.activeAssistantId || `assistant-${this.seq}`;
+    const id = messageId || this.activeAssistantId || this.#allocateUniqueId(`assistant-${this.seq}`);
     let item = this.assistantById.get(id);
     if (!item) {
       item = {
@@ -1113,6 +1221,7 @@ export class SessionTimeline {
         ts: ts ?? Date.now(),
       };
       this.assistantById.set(id, item);
+      this.itemIds.add(id);
       this.items.push(item);
     }
     this.activeAssistantId = id;
@@ -1162,6 +1271,7 @@ export class SessionTimeline {
     return {
       meta: structuredClone(this.meta),
       seq: this.seq,
+      timelineEpoch: this.timelineEpoch,
       items: structuredClone(this.items),
       eventLog: includeEventLog ? structuredClone(this.eventLog) : [],
       activeAssistantId: this.activeAssistantId,
@@ -1187,18 +1297,41 @@ export class SessionTimeline {
           ? incoming.availableThinkingLevels
           : [],
         commands: Array.isArray(incoming.commands) ? incoming.commands : [],
+        draft:
+          incoming.draft &&
+          typeof incoming.draft === "object" &&
+          typeof incoming.draft.text === "string" &&
+          incoming.draft.text.length > 0
+            ? {
+                text: incoming.draft.text,
+                updatedAt: Number.isFinite(incoming.draft.updatedAt) ? incoming.draft.updatedAt : Date.now(),
+                sourceClientId:
+                  typeof incoming.draft.sourceClientId === "string" && incoming.draft.sourceClientId.trim()
+                    ? incoming.draft.sourceClientId.trim()
+                    : null,
+              }
+            : null,
       };
     }
     this.seq = Number.isInteger(snapshot.seq) && snapshot.seq >= 0 ? snapshot.seq : 0;
+    this.timelineEpoch =
+      typeof snapshot.timelineEpoch === "string" && snapshot.timelineEpoch.trim()
+        ? snapshot.timelineEpoch.trim()
+        : createTimelineEpoch();
     this.items = Array.isArray(snapshot.items) ? structuredClone(snapshot.items) : [];
     this.eventLog = Array.isArray(snapshot.eventLog) ? structuredClone(snapshot.eventLog) : [];
+    this.itemIds.clear();
+    this.remappedMessageIds.clear();
     this.assistantById.clear();
     this.toolById.clear();
     this.activeAssistantId = null;
     for (const item of this.items) {
       if (!item || typeof item !== "object") continue;
+      if (item.id) this.itemIds.add(item.id);
       if (item.role === "tool" && (item.toolCallId || item.id)) {
-        this.toolById.set(item.toolCallId || item.id, item);
+        const tid = item.toolCallId || item.id;
+        this.toolById.set(tid, item);
+        this.itemIds.add(tid);
       } else if (item.role === "assistant" && item.id) {
         this.assistantById.set(item.id, item);
         if (!item.done) this.activeAssistantId = item.id;
@@ -1225,15 +1358,28 @@ export class SessionTimeline {
   }
 
   #hydrateHistory(history) {
-    for (const item of history) {
+    for (let i = 0; i < history.length; i++) {
+      const rawItem = history[i];
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const baseId = rawItem.id || rawItem.toolCallId || `hist-${rawItem.role || "item"}-${i}`;
+      const uniqueId = this.#allocateUniqueId(baseId);
+      const item = uniqueId === rawItem.id ? rawItem : { ...rawItem, id: uniqueId };
       if (item.role === "user") {
-        pushUserItemReconcilingSkill(this.items, item);
+        const replacedId = pushUserItemReconcilingSkill(this.items, item);
+        if (replacedId) this.itemIds.delete(replacedId);
+        this.itemIds.add(item.id);
         continue;
       }
-      if (item.role === "tool" && item.toolCallId) {
-        this.toolById.set(item.toolCallId, item);
-      } else if (item.role === "assistant" && item.id) {
+      if (item.role === "tool") {
+        const tid = item.toolCallId || item.id;
+        this.toolById.set(tid, item);
+        this.itemIds.add(item.id);
+        this.itemIds.add(tid);
+      } else if (item.role === "assistant") {
         this.assistantById.set(item.id, item);
+        this.itemIds.add(item.id);
+      } else {
+        this.itemIds.add(item.id);
       }
       this.items.push(item);
     }

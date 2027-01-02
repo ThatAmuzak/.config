@@ -179,6 +179,113 @@ export function resolveOpencodeBinary(
   return "opencode.exe";
 }
 
+export function resolveCodexBinary(
+  configured,
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir()
+) {
+  const isFile = (p) => {
+    try {
+      return fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const getPathDirs = () => {
+    const rawPath = env.PATH ?? env.Path ?? "";
+    if (typeof rawPath !== "string" || !rawPath) return [];
+    const sep = platform === "win32" ? ";" : ":";
+    return rawPath
+      .split(sep)
+      .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+      .filter(Boolean);
+  };
+
+  const trimmed = typeof configured === "string" ? configured.trim() : "";
+  if (trimmed) {
+    return trimmed;
+  }
+
+  const exeName = platform === "win32" ? "codex.exe" : "codex";
+  for (const dir of getPathDirs()) {
+    const full = path.join(dir, exeName);
+    if (isFile(full)) return full;
+  }
+
+  if (platform === "win32") {
+    const standalone = path.join(
+      homeDir,
+      ".codex",
+      "packages",
+      "standalone",
+      "current",
+      "bin",
+      "codex.exe"
+    );
+    if (isFile(standalone)) return standalone;
+    return "codex.exe";
+  }
+
+  const standalonePosix = path.join(
+    homeDir,
+    ".codex",
+    "packages",
+    "standalone",
+    "current",
+    "bin",
+    "codex"
+  );
+  if (isFile(standalonePosix)) return standalonePosix;
+  return "codex";
+}
+
+export function resolveClaudeBinary(
+  configured,
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir()
+) {
+  const isFile = (p) => {
+    try {
+      return fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const getPathDirs = () => {
+    const rawPath = env.PATH ?? env.Path ?? "";
+    if (typeof rawPath !== "string" || !rawPath) return [];
+    const sep = platform === "win32" ? ";" : ":";
+    return rawPath
+      .split(sep)
+      .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+      .filter(Boolean);
+  };
+
+  const trimmed = typeof configured === "string" ? configured.trim() : "";
+  if (trimmed) {
+    return trimmed;
+  }
+
+  const names = platform === "win32" ? ["claude.exe", "claude.cmd", "claude"] : ["claude"];
+  for (const dir of getPathDirs()) {
+    for (const name of names) {
+      const full = path.join(dir, name);
+      if (isFile(full)) return full;
+    }
+  }
+
+  const localBin = path.join(
+    homeDir,
+    ".local",
+    "bin",
+    platform === "win32" ? "claude.exe" : "claude"
+  );
+  if (isFile(localBin)) return localBin;
+  return platform === "win32" ? "claude.exe" : "claude";
+}
+
 export function loadConfig(env = process.env) {
   const appHome = resolveAppHome(env);
   const piDir = resolvePiDir(env);
@@ -207,6 +314,16 @@ export function loadConfig(env = process.env) {
     (typeof fileConfig.opencodeBinary === "string" && fileConfig.opencodeBinary.trim()) ||
     "";
   const opencodeBinary = resolveOpencodeBinary(configuredOpencodeBinary, env, process.platform);
+  const configuredCodexBinary =
+    env.AGENT_DAEMON_CODEX_BINARY?.trim() ||
+    (typeof fileConfig.codexBinary === "string" && fileConfig.codexBinary.trim()) ||
+    "";
+  const codexBinary = resolveCodexBinary(configuredCodexBinary, env, process.platform);
+  const configuredClaudeBinary =
+    env.AGENT_DAEMON_CLAUDE_BINARY?.trim() ||
+    (typeof fileConfig.claudeBinary === "string" && fileConfig.claudeBinary.trim()) ||
+    "";
+  const claudeBinary = resolveClaudeBinary(configuredClaudeBinary, env, process.platform);
   const rawPort = env.AGENT_DAEMON_PORT?.trim();
   let port = 0;
   if (rawPort) {
@@ -276,6 +393,8 @@ export function loadConfig(env = process.env) {
     piLauncherPath,
     agyBinary,
     opencodeBinary,
+    codexBinary,
+    claudeBinary,
     herdrAppBinary,
     host,
     port,

@@ -55,6 +55,12 @@ export default class KelpieView extends View {
   init(_props, cx) {
     this.viewProps = props() || {};
     this.instanceId = `kelpie-${Date.now()}-${nextInstanceSeq++}`;
+    this.clientId = this.instanceId;
+    this.draftSyncTimer = null;
+    this.lastSyncedDraftText = "";
+    this.lastLocalEditAt = 0;
+    this.lastDraftPushAt = 0;
+    this.applyingRemoteDraft = false;
     this.timeline = createTimelineState();
     this.rows = [];
     this.rowMap = new Map();
@@ -175,6 +181,7 @@ export default class KelpieView extends View {
 
     this.client = new DaemonClient({
       onEvent: (ev) => this.session.handleDaemonEvent(ev, cx),
+      onDraftUpdated: (msg) => this.session.handleDraftUpdated(msg, cx),
       onStatus: (status, err, info) => {
         this.connState = status;
         this.connError = err || "";
@@ -338,6 +345,10 @@ export default class KelpieView extends View {
       }
       this.allowNextNewline = false;
       this.composer.syncSnapshot();
+      if (!this.applyingRemoteDraft) {
+        this.lastLocalEditAt = Date.now();
+        this.composer.scheduleDraftSync(cx, val.length === 0);
+      }
       // Native GPUI Textarea repaints typed characters directly; only notify when JS chrome changed.
       if (hadPicker || Boolean(this.picker) || (val.length > 0 && hadCtrlCHint)) {
         cx.notify();
@@ -381,6 +392,7 @@ export default class KelpieView extends View {
     }
     if (this.client) await this.client.close();
     this.pickers.cancelFileQueryTimer();
+    this.composer.cancelDraftSyncTimer();
     this.composer.clearCtrlCHint();
     this.composer.clearExternalEditorState();
     for (const handle of [this.input, this.pickerInput, this.approvalInput, this.approvalEditor, this.scrollHandle, this.handle]) {

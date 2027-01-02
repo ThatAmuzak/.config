@@ -127,6 +127,11 @@ function bumpRev(item) {
 }
 
 function syncAssistantBlockText(item, type, singleBlock) {
+  if (item.blocks.length === 1 && singleBlock && singleBlock.type === type) {
+    if (type === "text") item.text = singleBlock.text;
+    else item.thinking = singleBlock.text;
+    return;
+  }
   let count = 0;
   for (let i = 0; i < item.blocks.length; i++) {
     if (item.blocks[i]?.type === type) count += 1;

@@ -84,6 +84,8 @@ function kelpieHarnessLabel(harness) {
   if (h === "pi") return "Kelpie-Pi";
   if (h === "agy") return "Kelpie-Agy";
   if (h === "opencode") return "Kelpie-OpenCode";
+  if (h === "codex") return "Kelpie-Codex";
+  if (h === "claude") return "Kelpie-Claude";
   return "Kelpie";
 }
 
@@ -96,7 +98,11 @@ function harnessBadgeColors(harness, t, isDark) {
         ? isDark ? TOKYO_NIGHT.mauve : t.ansi5
         : h === "opencode"
           ? isDark ? TOKYO_NIGHT.teal : t.ansi2
-          : isDark ? TOKYO_NIGHT.cyan : t.accent;
+          : h === "codex"
+            ? isDark ? TOKYO_NIGHT.green : t.ansi2
+            : h === "claude"
+              ? isDark ? TOKYO_NIGHT.orange : t.ansi3
+              : isDark ? TOKYO_NIGHT.cyan : t.accent;
   return { bg: fg + "1f", border: fg + "4a", fg };
 }
 

@@ -19,9 +19,9 @@ import {
 import {
   buildChildEnv,
   buildMediaCtx,
+  createMessageIdPrefix,
   createStderrRingBuffer,
-  forceKillTree,
-  waitForExit,
+  terminateChildProcess,
   zeroUsageTotals,
 } from "./process-utils.mjs";
 
@@ -563,6 +563,7 @@ export class PiRpcAdapter {
     this.exitPromise = null;
     this.streaming = false;
     this.commandSeq = 0;
+    this.msgIdPrefix = createMessageIdPrefix();
     this.messageSeq = 0;
     this.turnEpoch = 0;
     this.currentAssistantId = null;
@@ -730,9 +731,12 @@ export class PiRpcAdapter {
     }
     const raw = await this.#sendCommand("set_model", { provider: p, modelId: m }, 15000);
     this.currentModel = normalizeModelRef(raw);
+    const levelsRes = await this.#sendCommand("get_available_thinking_levels", {}, 5000).catch(() => null);
+    const availableThinkingLevels = Array.isArray(levelsRes?.levels) ? levelsRes.levels : undefined;
     this.onEvent({
       type: "state_update",
       model: this.currentModel,
+      ...(availableThinkingLevels !== undefined ? { availableThinkingLevels } : {}),
     });
     return this.currentModel;
   }
@@ -741,10 +745,13 @@ export class PiRpcAdapter {
     const res = await this.#sendCommand("cycle_model", {}, 15000);
     if (res?.model) {
       this.currentModel = normalizeModelRef(res.model);
+      const levelsRes = await this.#sendCommand("get_available_thinking_levels", {}, 5000).catch(() => null);
+      const availableThinkingLevels = Array.isArray(levelsRes?.levels) ? levelsRes.levels : undefined;
       this.onEvent({
         type: "state_update",
         model: this.currentModel,
         thinkingLevel: res.thinkingLevel,
+        ...(availableThinkingLevels !== undefined ? { availableThinkingLevels } : {}),
       });
     }
     return res;
@@ -913,27 +920,9 @@ export class PiRpcAdapter {
     }
 
     const child = this.proc;
-    if (!child || this.exited) return;
-
-    try {
-      child.stdin.end();
-    } catch {
-      // Ignore already-closed stdin.
-    }
-
-    const exitedGracefully = await waitForExit(this.exitPromise, this.exited, 2000);
-    if (!exitedGracefully && !this.exited) {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Ignore kill race.
-      }
-      const exitedAfterTerm = await waitForExit(this.exitPromise, this.exited, 750);
-      if (!exitedAfterTerm && !this.exited) {
-        forceKillTree(child);
-        await waitForExit(this.exitPromise, this.exited, 1000);
-      }
-    }
+    await terminateChildProcess(child, this.exitPromise, () => this.exited, {
+      gracefulTimeoutMs: 2000,
+    });
   }
 
   #mediaCtx() {
@@ -969,7 +958,7 @@ export class PiRpcAdapter {
             this.queuedDeliveries.splice(idx, 1);
             this.onEvent({
               type: "user_message",
-              messageId: `user-${++this.messageSeq}`,
+              messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
               text,
               ...(media.length > 0 ? { media } : {}),
               delivery,
@@ -1004,7 +993,7 @@ export class PiRpcAdapter {
     if (hasContent && !isSkill) {
       this.onEvent({
         type: "user_message",
-        messageId: `user-${++this.messageSeq}`,
+        messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
         text,
         ...(media.length > 0 ? { media } : {}),
         delivery,
@@ -1238,7 +1227,7 @@ export class PiRpcAdapter {
         const msg = record.message;
         if (!msg) break;
         if (msg.role === "assistant") {
-          this.currentAssistantId = `asst-${++this.messageSeq}`;
+          this.currentAssistantId = `asst-${this.msgIdPrefix}-${++this.messageSeq}`;
           this.firstOutputTokenMs = null;
           this.onEvent({
             type: "message_start",
@@ -1262,7 +1251,7 @@ export class PiRpcAdapter {
               const media = pending.media?.length ? pending.media : msgMedia;
               this.onEvent({
                 type: "user_message",
-                messageId: `user-${++this.messageSeq}`,
+                messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
                 text,
                 ...(media.length > 0 ? { media } : {}),
                 ...(pending.delivery ? { delivery: pending.delivery } : {}),
@@ -1275,7 +1264,7 @@ export class PiRpcAdapter {
               const media = queued.media?.length ? queued.media : msgMedia;
               this.onEvent({
                 type: "user_message",
-                messageId: `user-${++this.messageSeq}`,
+                messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
                 text,
                 ...(media.length > 0 ? { media } : {}),
                 delivery: queued.delivery,
@@ -1284,7 +1273,7 @@ export class PiRpcAdapter {
               this.onEvent({
                 type: "message_start",
                 role: "user",
-                messageId: `user-${++this.messageSeq}`,
+                messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
                 text,
                 ...(msgMedia.length > 0 ? { media: msgMedia } : {}),
               });
@@ -1314,7 +1303,7 @@ export class PiRpcAdapter {
         }
         if (!sub || typeof sub !== "object") break;
         if (!this.currentAssistantId) {
-          this.currentAssistantId = `asst-${++this.messageSeq}`;
+          this.currentAssistantId = `asst-${this.msgIdPrefix}-${++this.messageSeq}`;
         }
         if (sub.type === "text_delta" && typeof sub.delta === "string") {
           this.onEvent({
@@ -1344,7 +1333,7 @@ export class PiRpcAdapter {
         const msg = record.message;
         if (!msg) break;
         if (msg.role === "assistant") {
-          const messageId = this.currentAssistantId || `asst-${++this.messageSeq}`;
+          const messageId = this.currentAssistantId || `asst-${this.msgIdPrefix}-${++this.messageSeq}`;
           let usagePatch;
           if (msg.usage) {
             usagePatch = this.#buildLiveUsage(msg.usage);

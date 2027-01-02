@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { AgyAcpAdapter, normalizeAcpPath } from "../src/adapters/agy-acp.mjs";
+import { AgyAcpAdapter, groupAgyModelFamilies, normalizeAcpPath } from "../src/adapters/agy-acp.mjs";
 import { startDaemon } from "../src/daemon.mjs";
 import { sanitizeSessionOptions } from "../src/registry.mjs";
 
@@ -608,17 +608,26 @@ function finishPrimaryTurn() {
     assert.equal(caps.nativeDiffs, true);
     assert.equal(caps.reportsCost, false);
     assert.equal(caps.reportsTps, false);
-    assert.equal(caps.supportsSteer, false);
+    assert.equal(caps.supportsSteer, true);
     assert.equal(caps.supportsFollowUp, false);
     assert.equal(caps.reportsContextWindow, true);
     assert.equal(caps.reportsCacheHit, true);
     assert.equal(caps.supportsModelSwitch, true);
     assert.equal(caps.supportsEffortCycle, true);
-    assert.equal(created.session.model.id, "gemini-helium-medium");
+    // Backwards-compatible sibling model ID decomposes into clean base model + separate effort.
+    assert.equal(created.session.model.id, "gemini-helium");
+    assert.equal(created.session.model.name, "Gemini Helium");
     assert.equal(created.session.thinkingLevel, "medium");
+    assert.deepEqual(
+      created.session.availableModels.map((m) => ({ id: m.id, name: m.name })),
+      [
+        { id: "gemini-4-neon", name: "Gemini Neon" },
+        { id: "gemini-helium", name: "Gemini Helium" },
+      ]
+    );
 
-    // Honest errors for unsupported queue actions.
-    await assert.rejects(() => ws.send("steer", { sessionId, text: "nope" }), /steer/i);
+    // Honest errors for idle steer / unsupported follow-up queues.
+    await assert.rejects(() => ws.send("steer", { sessionId, text: "nope" }), /no active agy turn/i);
     await assert.rejects(() => ws.send("follow_up", { sessionId, text: "nope" }), /follow-up/i);
 
     assert.equal(created.session.commands.length, 2);
@@ -702,11 +711,12 @@ function finishPrimaryTurn() {
     assert.equal(snap.session.usage.tps, null);
     assert.ok(snap.session.usage.cacheHitRate > 0);
 
-    // Effort & model switching.
+    // Effort & model switching keeps model ID/name clean and effort separate.
     await ws.send("set_thinking_level", { sessionId, level: "high" });
     const afterEffort = await ws.send("get_snapshot", { sessionId });
     assert.equal(afterEffort.session.thinkingLevel, "high");
-    assert.equal(afterEffort.session.model.id, "gemini-helium-high");
+    assert.equal(afterEffort.session.model.id, "gemini-helium");
+    assert.equal(afterEffort.session.model.name, "Gemini Helium");
 
     // Turn cancel / interrupt.
     const prevTurnCount = ws.events.filter((e) => e.type === "turn_completed").length;
@@ -1119,7 +1129,16 @@ rl.on("line", (line) => {
     assert.ok(ready);
     assert.deepEqual(ready.availableThinkingLevels, ["low", "medium", "high", "xhigh"]);
     assert.equal(ready.thinkingLevel, "medium");
-    assert.equal(ready.model.id, "gemini-neon-medium");
+    // Model picker exposes clean deduplicated models without effort baked into id or name.
+    assert.equal(ready.model.id, "gemini-neon");
+    assert.equal(ready.model.name, "Gemini Neon");
+    assert.deepEqual(
+      ready.availableModels.map((m) => ({ id: m.id, name: m.name })),
+      [
+        { id: "gemini-neon", name: "Gemini Neon" },
+        { id: "standalone-fast", name: "Standalone Fast" },
+      ]
+    );
     assert.ok(ready.startupContext);
     assert.ok(ready.startupContext.contextFiles.some((f) => f.label === "AGENTS.md"));
     assert.deepEqual(ready.startupContext.extensions, []);
@@ -1132,18 +1151,22 @@ rl.on("line", (line) => {
     const msgEnd = events.find((e) => e.type === "message_end");
     assert.equal(msgEnd.text, "perm=allow-once,mode=accept-edits");
 
-    // Cycle effort: medium -> high -> xhigh -> low via sibling model IDs.
+    // Cycle effort: medium -> high -> xhigh -> low via sibling wire IDs while keeping clean model ID/name.
     const c1 = await adapter.cycleThinkingLevel();
     assert.equal(c1.level, "high");
-    assert.equal(adapter.currentModel.id, "gemini-neon-high");
+    assert.equal(adapter.currentModel.id, "gemini-neon");
+    assert.equal(adapter.currentModel.name, "Gemini Neon");
+    assert.equal(adapter.activeWireModelId, "gemini-neon-high");
 
     const c2 = await adapter.setThinkingLevel("xhigh");
     assert.equal(c2.level, "xhigh");
-    assert.equal(adapter.currentModel.id, "gemini-neon-xhigh");
+    assert.equal(adapter.currentModel.id, "gemini-neon");
+    assert.equal(adapter.activeWireModelId, "gemini-neon-xhigh");
 
     const c3 = await adapter.cycleThinkingLevel();
     assert.equal(c3.level, "low");
-    assert.equal(adapter.currentModel.id, "gemini-neon-low");
+    assert.equal(adapter.currentModel.id, "gemini-neon");
+    assert.equal(adapter.activeWireModelId, "gemini-neon-low");
 
     await assert.rejects(() => adapter.setThinkingLevel("bogus"), /not available/);
 
@@ -1152,6 +1175,238 @@ rl.on("line", (line) => {
     assert.equal(adapter.currentModel.id, "standalone-fast");
     assert.deepEqual(adapter.availableThinkingLevels, []);
     assert.equal(adapter.thinkingLevel, null);
+
+    // Switching back via clean base model ID picks default effort seamlessly.
+    await adapter.setModel("agy", "gemini-neon");
+    assert.equal(adapter.currentModel.id, "gemini-neon");
+    assert.equal(adapter.thinkingLevel, "medium");
+    assert.equal(adapter.activeWireModelId, "gemini-neon-medium");
+
+    // Backwards-compatible explicit sibling ID still decomposes cleanly into base model + effort.
+    await adapter.setModel("agy", "gemini-neon-xhigh");
+    assert.equal(adapter.currentModel.id, "gemini-neon");
+    assert.equal(adapter.thinkingLevel, "xhigh");
+    assert.equal(adapter.activeWireModelId, "gemini-neon-xhigh");
+  } finally {
+    await adapter.close();
+    removeDirQuietly(dir);
+  }
+});
+
+test("groupAgyModelFamilies deduplicates sibling effort variants cleanly", () => {
+  const grouped = groupAgyModelFamilies([
+    { id: "gemini-4-neon-xhigh", name: "Gemini Neon (XHigh)" },
+    { id: "gemini-4-neon-low", name: "Gemini Neon (Low)" },
+    { id: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+    { id: "gemini-4-neon-medium", name: "Gemini Neon (Medium)" },
+    { id: "standalone-fast", name: "Standalone Fast" },
+  ]);
+  assert.equal(grouped.families.length, 2);
+  assert.equal(grouped.families[0].id, "gemini-4-neon");
+  assert.equal(grouped.families[0].name, "Gemini Neon");
+  assert.deepEqual(grouped.families[0].levels, ["low", "medium", "high", "xhigh"]);
+  assert.equal(grouped.families[0].siblings.get("xhigh"), "gemini-4-neon-xhigh");
+  assert.equal(grouped.families[1].id, "standalone-fast");
+  assert.deepEqual(grouped.families[1].levels, []);
+});
+
+test("agy-acp live mid-turn steering: overlapping session/prompt without cancel, combined usage, pending prompt guard, and -32603 defense", async () => {
+  const dir = makeTempDir("agent-daemon-agy-steer-");
+  const fakeAcpPath = path.join(dir, "fake-steer-acp.mjs");
+
+  const fakeCode = `
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin });
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+let activeSessionId = "s-steer-1";
+let cancelCount = 0;
+let p1Id = null;
+let p1Timer = null;
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === undefined && msg.id === 9101) {
+    // Permission resolved -> finish blocked turn.
+    if (p1Id !== null) {
+      const id = p1Id;
+      p1Id = null;
+      write({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+    }
+    return;
+  }
+  if (msg.method === undefined) return;
+
+  if (msg.method === "session/cancel") {
+    cancelCount += 1;
+    return;
+  }
+
+  switch (msg.method) {
+    case "initialize":
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      break;
+    case "session/new":
+      write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: activeSessionId, configOptions: [] } });
+      break;
+    case "session/prompt": {
+      const text = msg.params.prompt?.[0]?.text || "";
+      if (text === "PRIMARY_SLOW") {
+        p1Id = msg.id;
+        write({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: activeSessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "p1-part1 " }, messageId: "m1" },
+          },
+        });
+        break;
+      }
+      if (text === "STEER_INJECT") {
+        const firstId = p1Id;
+        p1Id = null;
+        // Resolve P1 first with partial usage, then emit steered output and resolve P2 with more usage.
+        setTimeout(() => {
+          write({
+            jsonrpc: "2.0",
+            id: firstId,
+            result: {
+              stopReason: "end_turn",
+              usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 120 },
+            },
+          });
+        }, 20);
+        setTimeout(() => {
+          write({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: activeSessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "steered-ok cancel=" + cancelCount },
+                messageId: "m2",
+              },
+            },
+          });
+          write({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              stopReason: "end_turn",
+              usage: { inputTokens: 50, outputTokens: 30, cachedReadTokens: 10, cachedWriteTokens: 0, totalTokens: 90 },
+            },
+          });
+        }, 60);
+        break;
+      }
+      if (text === "PRIMARY_WITH_PERM") {
+        p1Id = msg.id;
+        write({
+          jsonrpc: "2.0",
+          id: 9101,
+          method: "session/request_permission",
+          params: {
+            sessionId: activeSessionId,
+            toolCall: { toolCallId: "tc-p1", kind: "execute", title: "Allow cmd?" },
+            options: [{ optionId: "allow-once", kind: "allow_once", name: "Allow" }],
+          },
+        });
+        break;
+      }
+      if (text === "PRIMARY_FOR_32603") {
+        p1Id = msg.id;
+        p1Timer = setTimeout(() => {
+          const id = p1Id;
+          p1Id = null;
+          write({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: activeSessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "primary-survived" }, messageId: "m3" },
+            },
+          });
+          write({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+        }, 80);
+        break;
+      }
+      if (text === "STEER_32603") {
+        write({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32603, message: "Internal error: blocked on interaction" },
+        });
+        break;
+      }
+      write({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      break;
+    }
+    case "session/close":
+      if (p1Timer) clearTimeout(p1Timer);
+      write({ jsonrpc: "2.0", id: msg.id, result: {} });
+      break;
+    default:
+      write({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "unsupported" } });
+  }
+});
+`;
+  fs.writeFileSync(fakeAcpPath, fakeCode, "utf8");
+
+  const events = [];
+  const adapter = new AgyAcpAdapter({
+    id: "steer-1",
+    cwd: dir,
+    config: { daemonVersion: "0.1.0" },
+    options: { skipPermissions: false },
+    internal: { spawnCommand: process.execPath, spawnArgs: [fakeAcpPath] },
+    onEvent: (ev) => events.push(ev),
+    onFileEdited: () => {},
+  });
+
+  try {
+    await adapter.start();
+
+    // 1. Concurrent steer overlaps P1 without cancel; single turn_completed with summed usage.
+    await adapter.prompt("PRIMARY_SLOW");
+    await waitUntil(() => events.some((e) => e.type === "text_delta" && e.delta.includes("p1-part1")));
+    const steerRes = await adapter.steer("STEER_INJECT");
+    assert.equal(steerRes.steered, true);
+    assert.equal(events.some((e) => e.type === "user_message" && e.delivery === "steer"), true);
+
+    const turnDone = await waitUntil(() => events.find((e) => e.type === "turn_completed"));
+    assert.equal(turnDone.aborted, false);
+    assert.equal(events.filter((e) => e.type === "turn_completed").length, 1);
+    assert.equal(turnDone.usage.totalTokens, 210);
+    assert.equal(turnDone.usage.inputTokens, 150);
+    assert.equal(turnDone.usage.outputTokens, 50);
+    assert.ok(
+      events.some((e) => e.type === "message_end" && e.text.includes("steered-ok cancel=0")),
+      "Steered prompt should complete without issuing session/cancel"
+    );
+
+    // 2. Pending permission prompt blocks steer cleanly.
+    events.length = 0;
+    await adapter.prompt("PRIMARY_WITH_PERM");
+    const permReq = await waitUntil(() => events.find((e) => e.type === "approval_request"));
+    await assert.rejects(() => adapter.steer("SHOULD_REJECT"), /pending permission or question/i);
+    await adapter.respondToRequest(permReq.requestId, { optionId: "allow-once" });
+    await waitUntil(() => events.find((e) => e.type === "turn_completed"));
+
+    // 3. -32603 race error on steered prompt emits non-fatal error without aborting P1.
+    events.length = 0;
+    await adapter.prompt("PRIMARY_FOR_32603");
+    await adapter.steer("STEER_32603");
+    const nonFatalErr = await waitUntil(() => events.find((e) => e.type === "error" && e.fatal === false));
+    assert.match(nonFatalErr.message, /waiting on an interaction/i);
+    assert.equal(adapter.streaming, true);
+    const survivedTurn = await waitUntil(() => events.find((e) => e.type === "turn_completed"));
+    assert.equal(survivedTurn.aborted, false);
+    assert.ok(events.some((e) => e.type === "message_end" && e.text.includes("primary-survived")));
   } finally {
     await adapter.close();
     removeDirQuietly(dir);
@@ -1206,7 +1461,7 @@ test(
       const sessionId = session.id;
       assert.equal(session.harness, "agy");
       assert.equal(session.status, "idle");
-      assert.equal(session.model.id, "gemini-helium-medium");
+      assert.equal(session.model.id, "gemini-helium");
       assert.equal(session.thinkingLevel, "medium");
       assert.equal(session.capabilities.streamsThinking, true);
       assert.equal(session.capabilities.reportsCost, false);

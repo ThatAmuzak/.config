@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { listClaudeSessionFiles } from "../adapters/claude-stream-json.mjs";
 import { clampConversationLimit, listPiConversations, listWorkspaceFiles } from "../discovery.mjs";
+import { isNativeConversationHarness } from "../harness-meta.mjs";
 
 export function resolveModelsPayload({ registry, sessionId = "", includeStoreFallback = true }) {
   const activeEntry = sessionId ? registry.getSession(sessionId) : null;
@@ -26,7 +28,7 @@ export async function resolveConversationsPayload({
     typeof cwd === "string" && cwd.trim() ? cwd.trim() : activeEntry?.cwd || "";
   const clampedLimit = clampConversationLimit(limit);
   let conversations = [];
-  if (resolvedHarness === "agy" || resolvedHarness === "opencode") {
+  if (isNativeConversationHarness(resolvedHarness)) {
     const target =
       activeEntry?.harness === resolvedHarness
         ? activeEntry
@@ -36,6 +38,12 @@ export async function resolveConversationsPayload({
         resolvedCwd || target.cwd,
         clampedLimit
       );
+    } else if (resolvedHarness === "claude") {
+      conversations = listClaudeSessionFiles({
+        claudeDir: config?.claudeDir,
+        cwd: resolvedCwd,
+        limit: clampedLimit,
+      });
     }
   } else if (resolvedHarness === "pi") {
     conversations = listPiConversations({

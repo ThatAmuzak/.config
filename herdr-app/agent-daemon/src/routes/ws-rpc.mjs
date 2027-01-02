@@ -34,6 +34,7 @@ const SESSION_ACTIONS = new Set([
   "navigate_tree",
   "set_session_name",
   "set_space",
+  "set_draft",
 ]);
 
 export function createWsMessageHandler({ config, registry, isWsAuthStillValid, closeRevokedWs }) {
@@ -100,6 +101,7 @@ export function createWsMessageHandler({ config, registry, isWsAuthStillValid, c
               tail: msg.tail,
               syncLimit: msg.syncLimit,
               cursors: msg.cursors,
+              forceFull: msg.forceFull === true,
             }),
           });
           return;
@@ -115,6 +117,9 @@ export function createWsMessageHandler({ config, registry, isWsAuthStillValid, c
             data: ws.mobileSync.setSyncMode({
               mode: msg.mode,
               focused: msg.focused,
+              cursor: msg.cursor,
+              forceTail: msg.forceTail === true,
+              tail: msg.tail,
             }),
           });
           return;

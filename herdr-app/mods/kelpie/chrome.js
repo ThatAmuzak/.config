@@ -36,7 +36,8 @@ export function renderStartupContextSummary(view, t) {
   }
   if (Array.isArray(meta.commands) && meta.commands.length > 0) {
     const harness = String(meta.harness || view.viewProps.harness || "").trim().toLowerCase();
-    const isAcpHarness = harness === "agy" || harness === "opencode";
+    const isAcpHarness =
+      harness === "agy" || harness === "opencode" || harness === "codex" || harness === "claude";
     for (const c of meta.commands) {
       if (c?.name && (c.source === "skill" || (isAcpHarness && c.source === "native"))) {
         addSkill(c.name, c.source);

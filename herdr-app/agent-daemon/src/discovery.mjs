@@ -657,6 +657,14 @@ export function discoverStartupContext({
     const opencodeDir = path.join(homeDir, ".config", "opencode");
     addContextFile(path.join(opencodeDir, "AGENTS.md"), "global");
     addContextFile(path.join(opencodeDir, "CLAUDE.md"), "global");
+  } else if (harness === "codex") {
+    const codexDir = path.join(homeDir, ".codex");
+    addContextFile(path.join(codexDir, "AGENTS.md"), "global");
+    addContextFile(path.join(codexDir, "AGENTS.override.md"), "global");
+  } else if (harness === "claude") {
+    const claudeDir = path.join(homeDir, ".claude");
+    addContextFile(path.join(claudeDir, "CLAUDE.md"), "global");
+    addContextFile(path.join(claudeDir, "AGENTS.md"), "global");
   } else {
     addContextFile(path.join(effectivePiDir, "AGENTS.md"), "global");
     addContextFile(path.join(effectivePiDir, "CLAUDE.md"), "global");
@@ -717,6 +725,50 @@ export function discoverStartupContext({
         });
       }
     }
+  } else if (harness === "codex") {
+    const codexDir = path.join(homeDir, ".codex");
+    scanSkillsDir(path.join(codexDir, "skills"), "global", seenSkills, skills);
+    scanSkillsDir(path.join(homeDir, ".agents", "skills"), "global", seenSkills, skills);
+    for (const dir of ancestors) {
+      scanSkillsDir(path.join(dir, ".codex", "skills"), "workspace", seenSkills, skills);
+      scanSkillsDir(path.join(dir, ".agents", "skills"), "workspace", seenSkills, skills);
+    }
+    if (Array.isArray(commands)) {
+      for (const cmd of commands) {
+        if (!cmd || typeof cmd.name !== "string" || !cmd.name.trim()) continue;
+        const name = cmd.name.trim();
+        const key = name.toLowerCase();
+        if (seenSkills.has(key)) continue;
+        seenSkills.add(key);
+        skills.push({
+          name,
+          source: cmd.source || "skill",
+          ...(cmd.path ? { path: cmd.path } : {}),
+        });
+      }
+    }
+  } else if (harness === "claude") {
+    const claudeDir = path.join(homeDir, ".claude");
+    scanSkillsDir(path.join(claudeDir, "skills"), "global", seenSkills, skills);
+    scanSkillsDir(path.join(homeDir, ".agents", "skills"), "global", seenSkills, skills);
+    for (const dir of ancestors) {
+      scanSkillsDir(path.join(dir, ".claude", "skills"), "workspace", seenSkills, skills);
+      scanSkillsDir(path.join(dir, ".agents", "skills"), "workspace", seenSkills, skills);
+    }
+    if (Array.isArray(commands)) {
+      for (const cmd of commands) {
+        if (!cmd || typeof cmd.name !== "string" || !cmd.name.trim()) continue;
+        const name = cmd.name.trim();
+        const key = name.toLowerCase();
+        if (seenSkills.has(key)) continue;
+        seenSkills.add(key);
+        skills.push({
+          name,
+          source: cmd.source || "native",
+          ...(cmd.path ? { path: cmd.path } : {}),
+        });
+      }
+    }
   } else {
     scanSkillsDir(path.join(effectivePiDir, "skills"), "global", seenSkills, skills);
     for (const dir of ancestors) {
@@ -754,7 +806,7 @@ export function discoverStartupContext({
       scanExtensionsDir(path.join(dir, ".opencode", "plugin"), "workspace", seenExt, extensions);
     }
     extensions.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
-  } else if (harness !== "agy") {
+  } else if (harness !== "agy" && harness !== "codex" && harness !== "claude") {
     const seenExt = new Set();
     scanExtensionsDir(path.join(effectivePiDir, "extensions"), "global", seenExt, extensions);
     if (resolvedCwd) {

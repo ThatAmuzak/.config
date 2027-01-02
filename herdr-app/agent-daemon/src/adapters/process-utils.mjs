@@ -1,7 +1,29 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import path from "node:path";
 
 const DEFAULT_MAX_STDERR_BYTES = 16 * 1024;
+
+export function createMessageIdPrefix() {
+  return crypto.randomBytes(4).toString("hex");
+}
+
+export function stringField(value) {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+export function recordField(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+// Some harnesses on Windows emit POSIX-prefixed drive paths like "/C:/Users/...".
+export function normalizeWindowsDrivePath(rawPath) {
+  if (typeof rawPath !== "string") return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  const winDrive = /^\/([A-Za-z]:[\\/].*)$/.exec(trimmed);
+  return winDrive ? winDrive[1] : trimmed;
+}
 
 export function buildChildEnv(internal = {}, options = {}, id = "") {
   const env = { ...process.env };
@@ -81,6 +103,41 @@ export function waitForExit(exitPromise, isExited, timeoutMs) {
       resolve(true);
     });
   });
+}
+
+export async function terminateChildProcess(
+  child,
+  exitPromise,
+  getIsExited,
+  { gracefulTimeoutMs = 1500, termTimeoutMs = 750, killTimeoutMs = 1000 } = {}
+) {
+  if (!child || getIsExited()) return;
+  try {
+    child.stdin?.end?.();
+  } catch {
+    // Ignore already-closed stdin.
+  }
+
+  const exitedGracefully = await waitForExit(exitPromise, getIsExited(), gracefulTimeoutMs);
+  if (exitedGracefully || getIsExited()) return;
+
+  if (process.platform === "win32") {
+    // On Windows, SIGTERM kills only the direct PID and skips child trees.
+    forceKillTree(child);
+    await waitForExit(exitPromise, getIsExited(), killTimeoutMs);
+    return;
+  }
+
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    // Ignore kill race.
+  }
+  const exitedAfterTerm = await waitForExit(exitPromise, getIsExited(), termTimeoutMs);
+  if (!exitedAfterTerm && !getIsExited()) {
+    forceKillTree(child);
+    await waitForExit(exitPromise, getIsExited(), killTimeoutMs);
+  }
 }
 
 export function buildMediaCtx(config, cwd) {

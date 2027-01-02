@@ -16,7 +16,7 @@ import {
 
 function usage() {
   console.error(
-    "Usage: hc-spawn [--template <name>] --name <name> [--cwd <dir>] [--harness <pi|agy|opencode>] [--model <provider/id|id>] [--provider <name>] [--thinking <level>] [--parent <id>] [--space <id>] [--no-model-inherit] [--outlive-parent] [--legacy-hc] [--dry-run] <task>"
+    "Usage: hc-spawn [--template <name>] --name <name> [--cwd <dir>] [--harness <pi|agy|opencode|codex|claude>] [--model <provider/id|id>] [--provider <name>] [--thinking <level>] [--parent <id>] [--space <id>] [--no-model-inherit] [--outlive-parent] [--legacy-hc] [--dry-run] <task>"
   );
   process.exit(2);
 }
@@ -100,6 +100,10 @@ function parseTemplate(tplPath) {
     if (base === "agy" || base === "agy.exe") templateHarness = "agy";
     else if (base === "opencode" || base === "opencode.exe" || base === "opencode.cmd") {
       templateHarness = "opencode";
+    } else if (base === "codex" || base === "codex.exe") {
+      templateHarness = "codex";
+    } else if (base === "claude" || base === "claude.exe") {
+      templateHarness = "claude";
     } else if (base === "pi" || base === "pi.cmd" || base === "pi.exe") templateHarness = "pi";
   }
 
@@ -180,8 +184,14 @@ if (!name || !task) usage();
 
 if (harness !== null) {
   harness = harness.trim().toLowerCase();
-  if (harness !== "pi" && harness !== "agy" && harness !== "opencode") {
-    console.error(`Unsupported harness: ${harness} (expected pi, agy, or opencode)`);
+  if (
+    harness !== "pi" &&
+    harness !== "agy" &&
+    harness !== "opencode" &&
+    harness !== "codex" &&
+    harness !== "claude"
+  ) {
+    console.error(`Unsupported harness: ${harness} (expected pi, agy, opencode, codex, or claude)`);
     process.exit(2);
   }
 }
@@ -225,6 +235,12 @@ if (explicitModel && /^opencode:/i.test(explicitModel)) {
 } else if (explicitModel && /^agy:/i.test(explicitModel)) {
   inferredHarnessFromModel = "agy";
   explicitModel = explicitModel.slice("agy:".length).trim();
+} else if (explicitModel && /^codex:/i.test(explicitModel)) {
+  inferredHarnessFromModel = "codex";
+  explicitModel = explicitModel.slice("codex:".length).trim();
+} else if (explicitModel && /^claude:/i.test(explicitModel)) {
+  inferredHarnessFromModel = "claude";
+  explicitModel = explicitModel.slice("claude:".length).trim();
 }
 if (explicitModel && !explicitProvider && explicitModel.includes("/")) {
   const slash = explicitModel.indexOf("/");
@@ -236,7 +252,11 @@ const inferredHarnessFromProvider =
     ? "agy"
     : explicitProvider?.toLowerCase() === "opencode"
       ? "opencode"
-      : null;
+      : explicitProvider?.toLowerCase() === "codex"
+        ? "codex"
+        : explicitProvider?.toLowerCase() === "claude"
+          ? "claude"
+          : null;
 const explicitInferredHarness = inferredHarnessFromModel || inferredHarnessFromProvider;
 
 const daemonStateHint = readDaemonState(appHome);
@@ -375,7 +395,7 @@ if (template) sessionOptions.template = template;
 if (resolvedProvider) sessionOptions.provider = resolvedProvider;
 if (resolvedModel) sessionOptions.model = resolvedModel;
 if (resolvedThinking) sessionOptions.thinkingLevel = resolvedThinking;
-if (resolvedHarness === "opencode") {
+if (resolvedHarness === "opencode" || resolvedHarness === "codex" || resolvedHarness === "claude") {
   sessionOptions.skipPermissions = true;
 }
 if (resolvedHarness === "pi" && templateTools.length > 0) {
@@ -385,7 +405,10 @@ const parentCallbackInstruction = parent
   ? `When you finish (or if you are blocked and need input), report back to your parent session by running:\nhc-msg ${parent} "<concise summary>"`
   : "";
 const piAppendSystemPrompt = [templateBody, parentCallbackInstruction].filter(Boolean).join("\n\n");
-if (resolvedHarness === "pi" && piAppendSystemPrompt) {
+if (
+  (resolvedHarness === "pi" || resolvedHarness === "codex" || resolvedHarness === "claude") &&
+  piAppendSystemPrompt
+) {
   sessionOptions.appendSystemPrompt = piAppendSystemPrompt;
 }
 

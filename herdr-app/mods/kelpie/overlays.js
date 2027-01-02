@@ -1,5 +1,6 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
+import { harnessAccentColor } from "./format.js";
 import {
   formatContextWindowShort,
   formatRelativeAge,
@@ -572,12 +573,7 @@ function renderPickerRow(picker, item, absoluteIdx, selected, t, opts) {
     const ctxText = formatContextWindowShort(item.contextWindow);
     const isActive = picker.kind === "model-switch" && activeModelRef && ref === activeModelRef;
     const itemHarness = String(item.harness || "").trim().toLowerCase();
-    const harnessColor =
-      itemHarness === "agy"
-        ? t.ansi5
-        : itemHarness === "opencode"
-          ? t.teal || t.ansi2
-          : t.ansi4;
+    const harnessColor = harnessAccentColor(itemHarness, t);
     return rowBase
       .child(
         div()

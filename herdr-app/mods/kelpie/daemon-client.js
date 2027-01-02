@@ -87,6 +87,7 @@ function cancelTask(task) {
 export class DaemonClient {
   constructor({
     onEvent,
+    onDraftUpdated,
     onStatus,
     onDisconnect,
     onReconnect,
@@ -101,6 +102,7 @@ export class DaemonClient {
     daemonRelaunchCooldownMs,
   } = {}) {
     this.onEvent = onEvent;
+    this.onDraftUpdated = onDraftUpdated;
     this.onStatus = onStatus;
     this.onDisconnect = onDisconnect;
     this.onReconnect = onReconnect;
@@ -527,6 +529,8 @@ export class DaemonClient {
           ? parsed.reason.trim()
           : "Daemon reloading";
       conn.reloadRetryMs = normalizeMs(parsed.retryAfterMs, 150);
+    } else if (parsed.type === "draft_updated") {
+      this.onDraftUpdated?.(parsed);
     } else if (parsed.type === "event" && parsed.event) {
       this.onEvent?.(parsed.event);
     }

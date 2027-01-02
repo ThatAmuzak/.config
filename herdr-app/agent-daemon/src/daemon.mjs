@@ -134,6 +134,14 @@ function registerRuntimeAdapters(registry, runtime, { adapterFactory, adapterFac
     "opencode",
     adapterFactories?.opencode || ((ctx) => new runtime.OpencodeAcpAdapter(ctx))
   );
+  registry.registerAdapter(
+    "codex",
+    adapterFactories?.codex || ((ctx) => new runtime.CodexAppServerAdapter(ctx))
+  );
+  registry.registerAdapter(
+    "claude",
+    adapterFactories?.claude || ((ctx) => new runtime.ClaudeStreamJsonAdapter(ctx))
+  );
 }
 
 export async function startDaemon(overrides = {}) {

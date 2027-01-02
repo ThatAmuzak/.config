@@ -115,6 +115,18 @@ function opencode-raw {
     if (-not $exe) { $exe = 'opencode.cmd' }
     & $exe @args
 }
+function codex-raw {
+    $exe = (Get-Command -Name 'codex.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $exe) { $exe = Join-Path $env:USERPROFILE '.codex\packages\standalone\current\bin\codex.exe' }
+    & $exe @args
+}
+function claude-raw {
+    $exe = (Get-Command -Name 'claude.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $exe) { $exe = Join-Path $env:USERPROFILE '.local\bin\claude.exe' }
+    & $exe @args
+}
 function agy      { & $global:__herdr_flip_shim 'agy' @args }
 function pi       { & $global:__herdr_flip_shim 'pi' @args }
 function opencode { & $global:__herdr_flip_shim 'opencode' @args }
+function codex    { & $global:__herdr_flip_shim 'codex' @args }
+function claude   { & $global:__herdr_flip_shim 'claude' @args }

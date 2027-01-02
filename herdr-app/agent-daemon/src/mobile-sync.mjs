@@ -18,6 +18,19 @@ const MAX_MOBILE_DIFF_LINES = 12;
 
 const IMMEDIATE_OPS = new Set(["tc", "req", "req_res", "sc", "sx", "err", "reset"]);
 const LOBBY_CRITICAL_OPS = new Set(["req", "req_res", "tc", "err", "sc", "sx"]);
+const SUMMARY_TRIGGER_EVENTS = new Set([
+  "state_update",
+  "session_ready",
+  "session_reset",
+  "turn_started",
+  "turn_completed",
+  "approval_request",
+  "user_input_request",
+  "request_resolved",
+  "error",
+  "message_end",
+  "user_message",
+]);
 const CHECKPOINT_ALLOWED_OPS = new Set([
   "um",
   "tdone",
@@ -34,6 +47,32 @@ const CHECKPOINT_ALLOWED_OPS = new Set([
   "queue",
   "usage",
 ]);
+
+function deepEqual(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  const aIsArr = Array.isArray(a);
+  if (aIsArr !== Array.isArray(b)) return false;
+  if (aIsArr) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const k = aKeys[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !deepEqual(a[k], b[k])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function modelLabel(model) {
   if (!model) return null;
@@ -61,10 +100,20 @@ export function compactSummary(summary) {
   if (summary.parent) out.par = summary.parent;
   const m = modelLabel(summary.model);
   if (m) out.m = m;
-  if (summary.model && typeof summary.model === "object" && summary.model.provider) {
-    out.mp = summary.model.provider;
+  if (summary.model && typeof summary.model === "object") {
+    if (summary.model.provider) out.mp = summary.model.provider;
+    if (typeof summary.model.name === "string" && summary.model.name.trim() && summary.model.name !== m) {
+      out.mn = summary.model.name.trim();
+    }
   }
   if (summary.thinkingLevel) out.tl = summary.thinkingLevel;
+  if (summary.draft && typeof summary.draft === "object" && typeof summary.draft.text === "string" && summary.draft.text.length > 0) {
+    out.dr = {
+      text: summary.draft.text,
+      updatedAt: Number.isFinite(summary.draft.updatedAt) ? summary.draft.updatedAt : 0,
+      sourceClientId: summary.draft.sourceClientId || null,
+    };
+  }
   if (summary.capabilities && typeof summary.capabilities === "object") {
     out.cap = summary.capabilities;
   }
@@ -87,6 +136,7 @@ export function compactSummary(summary) {
     }
   }
   if (summary.lastPreview) out.prev = summary.lastPreview;
+  if (summary.timelineEpoch) out.ep = summary.timelineEpoch;
   if (Array.isArray(summary.pendingRequests) && summary.pendingRequests.length > 0) {
     out.pr = summary.pendingRequests.map((r) => ({
       requestId: r.requestId,
@@ -114,17 +164,10 @@ export function diffCompactSummary(prev, next) {
   let changed = false;
   const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
   for (const k of keys) {
-    if (k === "id" || k === "seq") continue;
+    if (k === "id" || k === "seq" || k === "dr") continue;
     const pv = prev[k];
     const nv = next[k];
-    const same =
-      pv === nv ||
-      (pv !== null &&
-        nv !== null &&
-        typeof pv === "object" &&
-        typeof nv === "object" &&
-        JSON.stringify(pv) === JSON.stringify(nv));
-    if (!same) {
+    if (!deepEqual(pv, nv)) {
       patch[k] = nv === undefined ? null : nv;
       changed = true;
     }
@@ -361,11 +404,16 @@ export function projectEventToMobileOp(event, timeline, { checkpoint = false } =
 
     case "session_reset":
     case "session_ready": {
-      if (event.type === "session_ready" && event.replace !== true) return null;
+      const shouldEmitReset =
+        event.type === "session_reset" ||
+        event.replace === true ||
+        event.historyHydrated === true ||
+        (Array.isArray(event.history) && event.history.length > 0);
+      if (!shouldEmitReset) return null;
       const tailData = timeline
         ? timeline.getTimelineTail(DEFAULT_TAIL_LIMIT, { mobile: true })
-        : { items: [], hasOlder: false, oldestId: null, total: 0 };
-      return {
+        : { items: [], hasOlder: false, oldestId: null, total: 0, timelineEpoch: null };
+      const op = {
         t: "reset",
         s,
         q,
@@ -374,6 +422,8 @@ export function projectEventToMobileOp(event, timeline, { checkpoint = false } =
         total: tailData.total,
         items: tailData.items,
       };
+      if (tailData.timelineEpoch) op.ep = tailData.timelineEpoch;
+      return op;
     }
 
     default:
@@ -401,14 +451,19 @@ export class MobileSyncBuffer {
 
   #selectTopSessions(limit) {
     const entries = Array.from(this.registry.sessions.values()).filter((e) => !e.closing);
-    const nonSub = entries.filter((e) => !e.timeline.meta.isSubagent);
-    nonSub.sort((a, b) => {
-      const pa = a.id === this.focused ? 3 : a.timeline.meta.status === "blocked" ? 2 : a.timeline.meta.streaming ? 1 : 0;
-      const pb = b.id === this.focused ? 3 : b.timeline.meta.status === "blocked" ? 2 : b.timeline.meta.streaming ? 1 : 0;
+    const priority = (e) => {
+      if (e.id === this.focused) return 4;
+      if (e.timeline.meta.status === "blocked") return 3;
+      if (e.timeline.meta.streaming || e.timeline.meta.status === "working") return 2;
+      return e.timeline.meta.isSubagent ? 0 : 1;
+    };
+    entries.sort((a, b) => {
+      const pa = priority(a);
+      const pb = priority(b);
       if (pa !== pb) return pb - pa;
       return (b.timeline.meta.updatedAt ?? 0) - (a.timeline.meta.updatedAt ?? 0);
     });
-    const selected = nonSub.slice(0, limit);
+    const selected = entries.slice(0, limit);
     if (this.focused && !selected.some((e) => e.id === this.focused)) {
       const focusedEntry = this.registry.sessions.get(this.focused);
       if (focusedEntry && !focusedEntry.closing) {
@@ -418,12 +473,120 @@ export class MobileSyncBuffer {
     return selected;
   }
 
-  syncInit({ mode, focused, tail, syncLimit, cursors } = {}) {
+  #parseCursor(rawCursor) {
+    if (Number.isInteger(rawCursor) && rawCursor >= 0) {
+      return { seq: rawCursor, rich: false };
+    }
+    if (rawCursor && typeof rawCursor === "object") {
+      const seq = Number.isInteger(rawCursor.seq) && rawCursor.seq >= 0 ? rawCursor.seq : null;
+      const ep = typeof rawCursor.ep === "string" && rawCursor.ep.trim() ? rawCursor.ep.trim() : null;
+      const total = Number.isInteger(rawCursor.total) && rawCursor.total >= 0 ? rawCursor.total : null;
+      const count = Number.isInteger(rawCursor.count) && rawCursor.count >= 0 ? rawCursor.count : null;
+      const oldestId =
+        typeof rawCursor.oldestId === "string" && rawCursor.oldestId.trim()
+          ? rawCursor.oldestId.trim()
+          : null;
+      const latestId =
+        typeof rawCursor.latestId === "string" && rawCursor.latestId.trim()
+          ? rawCursor.latestId.trim()
+          : null;
+      return { seq, ep, total, count, oldestId, latestId, rich: true };
+    }
+    return null;
+  }
+
+  #buildSyncSlice(entry, rawCursor, tailLimit, { forceTail = false } = {}) {
+    entry.coalescer.flush();
+    const tl = entry.timeline;
+    const currentEp = tl.timelineEpoch || null;
+    const buildTail = () => {
+      const tailData = tl.getTimelineTail(tailLimit, { mobile: true });
+      const slice = {
+        mode: "tail",
+        seq: tl.seq,
+        hasOlder: tailData.hasOlder,
+        oldestId: tailData.oldestId,
+        total: tailData.total,
+        items: tailData.items,
+      };
+      if (currentEp) slice.ep = currentEp;
+      return slice;
+    };
+
+    if (forceTail) return buildTail();
+
+    const cursor = this.#parseCursor(rawCursor);
+    if (!cursor || cursor.seq === null) return buildTail();
+
+    if (cursor.rich) {
+      if (currentEp && cursor.ep !== currentEp) return buildTail();
+      if (tl.items.length > 0 && cursor.count === 0) return buildTail();
+      if (cursor.latestId && !tl.items.some((it) => it && it.id === cursor.latestId)) {
+        return buildTail();
+      }
+      if (cursor.oldestId && !tl.items.some((it) => it && it.id === cursor.oldestId)) {
+        return buildTail();
+      }
+    }
+
+    if (cursor.seq === tl.seq) {
+      if (cursor.rich) {
+        if (cursor.total !== null && cursor.total !== tl.items.length) return buildTail();
+        if (tl.items.length > 0) {
+          const actualLastId = tl.items[tl.items.length - 1]?.id ?? null;
+          if (cursor.latestId !== null && cursor.latestId !== actualLastId) return buildTail();
+          if (
+            cursor.count !== null &&
+            cursor.count >= tl.items.length &&
+            cursor.oldestId !== null &&
+            cursor.oldestId !== tl.items[0]?.id
+          ) {
+            return buildTail();
+          }
+          if (cursor.count !== null && cursor.count < Math.min(tl.items.length, tailLimit)) {
+            return buildTail();
+          }
+        }
+      }
+      const slice = { mode: "up_to_date", seq: tl.seq };
+      if (currentEp) slice.ep = currentEp;
+      return slice;
+    }
+
+    if (cursor.seq > 0 && tl.canDeltaFrom(cursor.seq)) {
+      const events = tl.getDeltaEvents(cursor.seq);
+      const hasHistoryReset = events.some(
+        (ev) =>
+          ev &&
+          (ev.type === "session_reset" ||
+            (ev.type === "session_ready" &&
+              (ev.replace === true ||
+                ev.historyHydrated === true ||
+                (Array.isArray(ev.history) && ev.history.length > 0))))
+      );
+      if (hasHistoryReset) return buildTail();
+      const ops = [];
+      for (const ev of events) {
+        const op = projectEventToMobileOp(ev, tl, {
+          checkpoint: this.mode === "background",
+        });
+        if (op) ops.push(op);
+      }
+      const slice = { mode: "delta", seq: tl.seq, ops };
+      if (currentEp) slice.ep = currentEp;
+      return slice;
+    }
+
+    return buildTail();
+  }
+
+  syncInit({ mode, focused, tail, syncLimit, cursors, forceFull } = {}) {
     this.mode = mode === "background" ? "background" : "foreground";
     this.focused = typeof focused === "string" && focused.trim() ? focused.trim() : null;
     this.syncLimit = Math.max(1, Math.min(50, Number.isInteger(syncLimit) ? syncLimit : DEFAULT_SYNC_LIMIT));
     const tailLimit = Math.max(1, Math.min(200, Number.isInteger(tail) ? tail : DEFAULT_TAIL_LIMIT));
     const cursorMap = cursors && typeof cursors === "object" ? cursors : {};
+    const forceTail = forceFull === true;
 
     const selected = this.#selectTopSessions(this.syncLimit);
     this.trackedSessions = new Set(selected.map((e) => e.id));
@@ -438,43 +601,17 @@ export class MobileSyncBuffer {
       const compact = compactSummary(summary);
       sessions.push(compact);
       this.lastSummaries.set(entry.id, compact);
-
-      const rawCursor = cursorMap[entry.id];
-      const sinceSeq = Number.isInteger(rawCursor) && rawCursor >= 0 ? rawCursor : null;
-
-      if (sinceSeq !== null && sinceSeq === entry.timeline.seq) {
-        sync[entry.id] = { mode: "up_to_date", seq: entry.timeline.seq };
-      } else if (sinceSeq !== null && sinceSeq > 0 && entry.timeline.canDeltaFrom(sinceSeq)) {
-        const events = entry.timeline.getDeltaEvents(sinceSeq);
-        const ops = [];
-        for (const ev of events) {
-          const op = projectEventToMobileOp(ev, entry.timeline, {
-            checkpoint: this.mode === "background",
-          });
-          if (op) ops.push(op);
-        }
-        sync[entry.id] = { mode: "delta", seq: entry.timeline.seq, ops };
-      } else {
-        const tailData = entry.timeline.getTimelineTail(tailLimit, { mobile: true });
-        sync[entry.id] = {
-          mode: "tail",
-          seq: entry.timeline.seq,
-          hasOlder: tailData.hasOlder,
-          oldestId: tailData.oldestId,
-          total: tailData.total,
-          items: tailData.items,
-        };
-      }
+      sync[entry.id] = this.#buildSyncSlice(entry, cursorMap[entry.id], tailLimit, { forceTail });
     }
 
-    // Also include non-tracked non-subagent sessions in the inbox summary list.
+    // Always include ALL remaining live sessions (both parents and active/idle subagents)
+    // in the inbox summary list so top-N timeline prefetch caps never drop live sessions.
     for (const entry of this.registry.sessions.values()) {
       if (entry.closing || this.trackedSessions.has(entry.id)) continue;
+      entry.coalescer.flush();
       const compact = compactSummary(entry.timeline.getSummary());
-      if (!entry.timeline.meta.isSubagent) {
-        sessions.push(compact);
-        this.lastSummaries.set(entry.id, compact);
-      }
+      sessions.push(compact);
+      this.lastSummaries.set(entry.id, compact);
     }
 
     this.initialized = true;
@@ -510,10 +647,11 @@ export class MobileSyncBuffer {
     };
   }
 
-  setSyncMode({ mode, focused } = {}) {
+  setSyncMode({ mode, focused, cursor, forceTail, tail } = {}) {
     const prevMode = this.mode;
     const nextMode = mode === "background" ? "background" : "foreground";
     const nextFocused = typeof focused === "string" && focused.trim() ? focused.trim() : null;
+    const wasTracked = Boolean(nextFocused && this.trackedSessions.has(nextFocused));
 
     this.mode = nextMode;
     this.focused = nextFocused;
@@ -529,14 +667,42 @@ export class MobileSyncBuffer {
       return { mode: this.mode, focused: this.focused };
     }
 
-    let catchup = null;
-    const shouldCatchup =
-      nextFocused && (prevMode === "background" || this.needsCatchup.has(nextFocused));
-    if (shouldCatchup) {
-      catchup = this.#buildSessionCatchup(nextFocused);
-      this.needsCatchup.delete(nextFocused);
+    const result = { mode: this.mode, focused: this.focused };
+    const hadCatchupNeeded = Boolean(
+      nextFocused && (prevMode === "background" || this.needsCatchup.has(nextFocused))
+    );
+
+    if (nextFocused) {
+      const entry = this.registry.getSession(nextFocused);
+      if (entry && !entry.closing) {
+        entry.coalescer.flush();
+        const compact = compactSummary(entry.timeline.getSummary());
+        this.lastSummaries.set(nextFocused, compact);
+
+        const wantsSlice = forceTail === true || cursor !== undefined || !wasTracked;
+        if (wantsSlice) {
+          const tailLimit = Math.max(1, Math.min(200, Number.isInteger(tail) ? tail : DEFAULT_TAIL_LIMIT));
+          const slice = this.#buildSyncSlice(entry, cursor, tailLimit, {
+            forceTail: forceTail === true || (!wasTracked && cursor === undefined),
+          });
+          result.session = compact;
+          result.slice = slice;
+          if (hadCatchupNeeded && slice.mode !== "tail") {
+            const catchup = this.#buildSessionCatchup(nextFocused);
+            if (catchup) result.catchup = catchup;
+          }
+          this.needsCatchup.delete(nextFocused);
+        } else if (hadCatchupNeeded) {
+          const catchup = this.#buildSessionCatchup(nextFocused);
+          if (catchup) result.catchup = catchup;
+          this.needsCatchup.delete(nextFocused);
+        }
+      } else {
+        this.needsCatchup.delete(nextFocused);
+      }
     }
-    return catchup ? { mode: this.mode, focused: this.focused, catchup } : { mode: this.mode, focused: this.focused };
+
+    return result;
   }
 
   pushEvent(sessionId, event, timeline) {
@@ -550,22 +716,14 @@ export class MobileSyncBuffer {
     });
 
     if (!isTracked) {
-      // Always deliver lobby-critical ops for non-subagent sessions beyond syncLimit.
-      if (timeline?.meta?.isSubagent) return;
+      // Deliver lobby-critical ops and summary diffs for ALL untracked live sessions
+      // (including active/idle subagents and sessions beyond syncLimit).
       if (op && LOBBY_CRITICAL_OPS.has(op.t)) {
         if (op.t !== "err" || op.fatal) {
           this.#sendBatch([op]);
         }
       }
-      if (
-        event.type === "state_update" ||
-        event.type === "turn_started" ||
-        event.type === "turn_completed" ||
-        event.type === "approval_request" ||
-        event.type === "user_input_request" ||
-        event.type === "request_resolved" ||
-        event.type === "error"
-      ) {
+      if (SUMMARY_TRIGGER_EVENTS.has(event.type)) {
         const nextSummary = compactSummary(timeline.getSummary());
         const prevSummary = this.lastSummaries.get(sessionId);
         const patch = diffCompactSummary(prevSummary, nextSummary);
@@ -611,19 +769,7 @@ export class MobileSyncBuffer {
     }
 
     // Emit diff-only session patch if summary changed.
-    if (
-      event.type === "state_update" ||
-      event.type === "session_ready" ||
-      event.type === "session_reset" ||
-      event.type === "turn_started" ||
-      event.type === "turn_completed" ||
-      event.type === "approval_request" ||
-      event.type === "user_input_request" ||
-      event.type === "request_resolved" ||
-      event.type === "error" ||
-      event.type === "message_end" ||
-      event.type === "user_message"
-    ) {
+    if (SUMMARY_TRIGGER_EVENTS.has(event.type)) {
       const nextSummary = compactSummary(timeline.getSummary());
       const prevSummary = this.lastSummaries.get(sessionId);
       const patch = diffCompactSummary(prevSummary, nextSummary);
@@ -642,7 +788,7 @@ export class MobileSyncBuffer {
     if (!this.initialized || this.disposed || this.ws.closed || !summary?.id) return;
     const compact = compactSummary(summary);
     if (kind === "session_created") {
-      if (!summary.isSubagent && this.trackedSessions.size < this.syncLimit) {
+      if (this.trackedSessions.size < this.syncLimit) {
         this.trackedSessions.add(summary.id);
       }
       this.lastSummaries.set(summary.id, compact);
@@ -650,6 +796,7 @@ export class MobileSyncBuffer {
     } else if (kind === "session_closed") {
       this.trackedSessions.delete(summary.id);
       this.lastSummaries.delete(summary.id);
+      this.needsCatchup.delete(summary.id);
       this.#sendBatch([{ t: "sx", s: summary.id }]);
     }
   }

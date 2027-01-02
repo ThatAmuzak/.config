@@ -193,6 +193,8 @@ export function harnessDisplayName(harness) {
   if (h === "pi") return "Kelpie-Pi";
   if (h === "agy") return "Kelpie-Agy";
   if (h === "opencode") return "Kelpie-OpenCode";
+  if (h === "codex") return "Kelpie-Codex";
+  if (h === "claude") return "Kelpie-Claude";
   return "Kelpie";
 }
 
@@ -201,6 +203,8 @@ export function harnessAccentColor(harness, t) {
   if (h === "pi") return t.ansi4 || TOKYO_NIGHT.blue;
   if (h === "agy") return t.ansi5 || TOKYO_NIGHT.mauve;
   if (h === "opencode") return t.teal || t.ansi2 || TOKYO_NIGHT.teal;
+  if (h === "codex") return t.ansi2 || TOKYO_NIGHT.green;
+  if (h === "claude") return t.orange || TOKYO_NIGHT.orange;
   return t.accent || TOKYO_NIGHT.blue;
 }
 

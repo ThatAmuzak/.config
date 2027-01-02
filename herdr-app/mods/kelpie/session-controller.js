@@ -195,6 +195,12 @@ export class SessionController {
         if (snapshot) {
           if (restoredFromShared) v.initialPromptSent = true;
           applySnapshot(v.timeline, snapshot);
+          const remoteDraft = snapshot.draft ?? snapshot.session?.draft ?? null;
+          if (remoteDraft && typeof remoteDraft.text === "string" && remoteDraft.text.length > 0) {
+            v.composer.applyRemoteDraft(remoteDraft, taskCx, { fromSnapshot: true });
+          } else if ((v.input?.value?.() ?? "").length > 0) {
+            v.composer.flushDraftSync(taskCx);
+          }
           v.rebuildRows();
           this.scheduleMediaResolve(taskCx);
           this.scheduleFileExistsCheck(taskCx);
@@ -330,6 +336,13 @@ export class SessionController {
         void this.attachSession(taskCx, true);
       }
     }
+  }
+
+  handleDraftUpdated(msg, cx) {
+    const v = this.view;
+    if (v.closed || !msg) return;
+    if (v.sessionId && msg.sessionId && msg.sessionId !== v.sessionId) return;
+    v.composer.applyRemoteDraft(msg, cx, { fromSnapshot: false });
   }
 
   handleDaemonEvent(event, cx) {
@@ -818,6 +831,8 @@ export class SessionController {
     v.sending = true;
     v.lastSendAt = now;
     v.composer.clearCtrlCHint();
+    v.composer.cancelDraftSyncTimer();
+    v.lastSyncedDraftText = "";
     v.pendingAttachments = [];
     v.composer.setValue("", 0, true);
     if (text) {
@@ -838,6 +853,7 @@ export class SessionController {
         const basePayload = {
           sessionId: sid,
           text,
+          clientId: v.clientId,
           ...(attachments.length > 0 ? { attachments } : {}),
         };
         if (streaming && asFollowUp && caps.supportsFollowUp) {
@@ -903,6 +919,8 @@ export class SessionController {
       return true;
     }
     if (cmd === "clear" || cmd === "new") {
+      v.composer.cancelDraftSyncTimer();
+      v.lastSyncedDraftText = "";
       v.composer.setValue("", 0, true);
       v.picker = null;
       if (v.sessionId && v.client?.connected) {

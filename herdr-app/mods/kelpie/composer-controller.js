@@ -12,6 +12,8 @@ import { normSlashes } from "./format.js";
 import { detectPlatform, MOD_ID } from "./protocol.js";
 
 const CTRL_C_EXIT_WINDOW_MS = 2000;
+const DRAFT_SYNC_INTERVAL_MS = 1600;
+const DRAFT_ACTIVE_TYPING_GUARD_MS = 2000;
 let cachedEditorEnv = null;
 
 export class ComposerController {
@@ -19,6 +21,108 @@ export class ComposerController {
     this.view = view;
     this.desiredVisualCol = null;
     this.lastArrowCursor = null;
+  }
+
+  cancelDraftSyncTimer() {
+    const v = this.view;
+    if (v.draftSyncTimer) {
+      try {
+        v.draftSyncTimer.cancel?.();
+      } catch {
+        // Ignore already-completed timer.
+      }
+      v.draftSyncTimer = null;
+    }
+  }
+
+  scheduleDraftSync(cx, immediate = false) {
+    const v = this.view;
+    if (v.applyingRemoteDraft || v.closed || v.exiting || !v.sessionId) return;
+    const text = v.input?.value?.() ?? "";
+    if (text === v.lastSyncedDraftText) {
+      this.cancelDraftSyncTimer();
+      return;
+    }
+    if (immediate) {
+      this.cancelDraftSyncTimer();
+      this.flushDraftSync(cx);
+      return;
+    }
+    if (!cx?.timer?.after) return;
+    this.cancelDraftSyncTimer();
+    const elapsed = Date.now() - (v.lastDraftPushAt || 0);
+    const delayMs =
+      elapsed >= DRAFT_SYNC_INTERVAL_MS ? 400 : Math.max(400, DRAFT_SYNC_INTERVAL_MS - elapsed);
+    v.draftSyncTimer = cx.timer.after(delayMs, (timerCx) => {
+      v.draftSyncTimer = null;
+      this.flushDraftSync(timerCx);
+    });
+  }
+
+  flushDraftSync(cx) {
+    const v = this.view;
+    if (v.closed || v.exiting || v.applyingRemoteDraft || !v.sessionId || !v.client?.connected) return;
+    const text = v.input?.value?.() ?? "";
+    if (text === v.lastSyncedDraftText) return;
+    const sid = v.sessionId;
+    const updatedAt = Date.now();
+    v.lastSyncedDraftText = text;
+    v.lastDraftPushAt = updatedAt;
+    cx?.spawn?.(async (taskCx) => {
+      try {
+        await v.client.request(
+          "set_draft",
+          { sessionId: sid, text, clientId: v.clientId, updatedAt },
+          { cx: taskCx, timeoutMs: 4000 }
+        );
+      } catch {
+        // Reset lastSyncedDraftText so the next edit or reconnect retries cleanly.
+        if (v.lastSyncedDraftText === text) {
+          v.lastSyncedDraftText = "";
+        }
+      }
+    });
+  }
+
+  applyRemoteDraft(draft, cx, { fromSnapshot = false } = {}) {
+    const v = this.view;
+    if (v.closed || v.exiting || v.externalEditorActive) return;
+    const remoteText = typeof draft?.text === "string" ? draft.text : "";
+    const remoteSource = typeof draft?.sourceClientId === "string" ? draft.sourceClientId : null;
+    const remoteUpdatedAt = Number.isFinite(draft?.updatedAt) ? draft.updatedAt : 0;
+
+    if (remoteSource && remoteSource === v.clientId) return;
+
+    const localText = v.input?.value?.() ?? "";
+    if (localText === remoteText) {
+      v.lastSyncedDraftText = remoteText;
+      return;
+    }
+
+    const now = Date.now();
+    if (fromSnapshot) {
+      if (!remoteText) return;
+      const localHasUnsynced = localText.length > 0 && localText !== v.lastSyncedDraftText;
+      if (localHasUnsynced && v.lastLocalEditAt > 0 && remoteUpdatedAt <= v.lastLocalEditAt) {
+        return;
+      }
+    } else {
+      const recentlyEdited = v.lastLocalEditAt > 0 && now - v.lastLocalEditAt < DRAFT_ACTIVE_TYPING_GUARD_MS;
+      const isCleanRemoteClear = remoteText.length === 0 && localText === v.lastSyncedDraftText;
+      if (recentlyEdited && !isCleanRemoteClear) {
+        return;
+      }
+    }
+
+    this.cancelDraftSyncTimer();
+    v.applyingRemoteDraft = true;
+    try {
+      this.setValue(remoteText, remoteText.length, true);
+      v.lastSyncedDraftText = remoteText;
+    } finally {
+      v.applyingRemoteDraft = false;
+    }
+    cx?.notify?.();
   }
 
   resetStickyCol() {
@@ -210,6 +314,8 @@ export class ComposerController {
         v.suppressTrigger = prevSuppress;
       }
       this.syncSnapshot();
+      v.lastLocalEditAt = Date.now();
+      this.scheduleDraftSync(cx, (v.input.value() || "").length === 0);
       const hadPicker = Boolean(v.picker);
       v.pickers.updateComposerTrigger(cx);
       if (hadPicker || Boolean(v.picker)) cx.notify();
@@ -259,6 +365,8 @@ export class ComposerController {
       v.picker = v.picker && v.isModalPickerOpen() ? v.picker : null;
       v.historyIndex = -1;
       this.setValue("", 0, true);
+      v.lastLocalEditAt = Date.now();
+      this.scheduleDraftSync(cx, true);
       cx.notify();
       return;
     }
@@ -343,6 +451,8 @@ export class ComposerController {
       const normalized = clipText.replace(/\r\n/g, "\n");
       const hadPicker = Boolean(v.picker);
       this.setValue(cur.slice(0, start) + normalized + cur.slice(end), start + normalized.length, true);
+      v.lastLocalEditAt = Date.now();
+      this.scheduleDraftSync(cx, false);
       v.pickers.updateComposerTrigger(cx);
       if (hadPicker || Boolean(v.picker)) cx.notify();
       return;
@@ -559,6 +669,8 @@ export class ComposerController {
                     ? normalized.slice(0, -1)
                     : normalized;
                 this.setValue(cleaned, cleaned.length, true);
+                v.lastLocalEditAt = Date.now();
+                this.scheduleDraftSync(taskCx, cleaned.length === 0);
               }
             } catch {
               // Ignore missing/unreadable temp file.

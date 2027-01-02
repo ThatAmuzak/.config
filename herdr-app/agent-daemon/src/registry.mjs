@@ -10,6 +10,7 @@ import {
 } from "./discovery.mjs";
 import { emitFileEvent } from "./file-events.mjs";
 import { expandAttachmentsForPrompt } from "./clipboard.mjs";
+import { isNativeConversationHarness, isSelfProviderHarness } from "./harness-meta.mjs";
 import { makeEvent } from "./protocol.mjs";
 import { ensureHerdrSpace } from "./spaces.mjs";
 import { SessionTimeline } from "./timeline.mjs";
@@ -45,6 +46,7 @@ const ALLOWED_SESSION_OPTIONS = new Set([
 ]);
 
 const AUTO_TITLE_MAX_LEN = 48;
+const MAX_DRAFT_CHARS = 256 * 1024;
 const SPACE_NAME_START_WAIT_MS = 500;
 const SPACE_CREATE_START_WAIT_MS = 3500;
 
@@ -248,7 +250,7 @@ export class SessionRegistry {
     const normalized = models
       .filter((m) => m && typeof m.id === "string" && m.id.trim())
       .map((m) => {
-        const provider = m.provider || (harness === "agy" ? "agy" : null);
+        const provider = m.provider || (isSelfProviderHarness(harness) ? harness : null);
         const ref = m.ref || (provider ? `${provider}/${m.id}` : m.id);
         return { ...m, provider, ref, harness };
       });
@@ -263,7 +265,7 @@ export class SessionRegistry {
     const out = [];
     const addModel = (m, harness) => {
       if (!m || typeof m.id !== "string" || !m.id.trim()) return;
-      const provider = m.provider || (harness === "agy" ? "agy" : null);
+      const provider = m.provider || (isSelfProviderHarness(harness) ? harness : null);
       const ref = m.ref || (provider ? `${provider}/${m.id}` : m.id);
       const key = `${harness}:${ref}`;
       if (seen.has(key)) return;
@@ -397,7 +399,7 @@ export class SessionRegistry {
     }
     if (meta.thinkingLevel) {
       out.thinkingLevel = meta.thinkingLevel;
-      if (harness === "agy" || harness === "opencode") {
+      if (isNativeConversationHarness(harness)) {
         out.effort = meta.thinkingLevel;
       }
     }
@@ -408,7 +410,7 @@ export class SessionRegistry {
         if (sf && fs.existsSync(sf)) {
           out.sessionFile = sf;
         }
-      } else if (harness === "agy" || harness === "opencode") {
+      } else if (isNativeConversationHarness(harness)) {
         const nativeId = typeof meta.nativeSessionId === "string" ? meta.nativeSessionId.trim() : "";
         if (nativeId) {
           out.conversationId = nativeId;
@@ -566,7 +568,15 @@ export class SessionRegistry {
       const prevSpaceName = timeline.meta.spaceName;
 
       if (rawEvent.type === "session_reset") {
+        const hadDraft = Boolean(timeline.meta.draft?.text);
         entry.autoTitled = false;
+        if (hadDraft) {
+          setImmediate(() => {
+            if (!entry.closing) {
+              this.#broadcastDraftUpdate(entry, { text: "", updatedAt: Date.now(), sourceClientId: null });
+            }
+          });
+        }
       }
 
       const sequenced = timeline.apply(rawEvent);
@@ -1217,10 +1227,101 @@ export class SessionRegistry {
     }
   }
 
+  #broadcastDraftUpdate(entry, { text, updatedAt, sourceClientId }) {
+    const frame = {
+      type: "draft_updated",
+      sessionId: entry.id,
+      text,
+      updatedAt,
+      sourceClientId: sourceClientId ?? null,
+    };
+    entry.broadcast(frame);
+    if (this.mobileV2Clients.size > 0) {
+      const payload = JSON.stringify(frame);
+      for (const client of this.mobileV2Clients) {
+        if (client.closed) {
+          this.mobileV2Clients.delete(client);
+          continue;
+        }
+        if (entry.subscribers.has(client)) continue;
+        const ok = client.sendText(payload);
+        if (!ok) {
+          this.mobileV2Clients.delete(client);
+        }
+      }
+    }
+  }
+
+  setSessionDraft(sessionId, payload = {}) {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) throw new Error(`Session not found: ${sessionId}`);
+    if (entry.closing) throw new Error(`Session closed: ${sessionId}`);
+
+    const rawText = typeof payload.text === "string" ? payload.text : "";
+    const text = rawText.length > MAX_DRAFT_CHARS ? rawText.slice(0, MAX_DRAFT_CHARS) : rawText;
+    const rawSource = payload.sourceClientId ?? payload.clientId;
+    const sourceClientId =
+      typeof rawSource === "string" && rawSource.trim() ? rawSource.trim() : null;
+    const updatedAt =
+      typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) && payload.updatedAt > 0
+        ? Math.floor(payload.updatedAt)
+        : Date.now();
+    const force = payload.force === true;
+
+    const prev = entry.timeline.meta.draft;
+    // Reject out-of-order packets from the same client while staying resilient to cross-device clock skew.
+    if (
+      !force &&
+      prev &&
+      sourceClientId &&
+      prev.sourceClientId === sourceClientId &&
+      updatedAt < prev.updatedAt
+    ) {
+      return {
+        sessionId,
+        draft: prev,
+        ignored: true,
+      };
+    }
+
+    if (text.length === 0) {
+      const changed = prev !== null;
+      entry.timeline.meta.draft = null;
+      if (changed || force) {
+        this.#broadcastDraftUpdate(entry, { text: "", updatedAt, sourceClientId });
+      }
+      return { sessionId, draft: null };
+    }
+
+    if (!force && prev && prev.text === text && prev.sourceClientId === sourceClientId) {
+      return { sessionId, draft: prev };
+    }
+
+    const nextDraft = { text, updatedAt, sourceClientId };
+    entry.timeline.meta.draft = nextDraft;
+    this.#broadcastDraftUpdate(entry, nextDraft);
+    return { sessionId, draft: nextDraft };
+  }
+
+  #clearDraftOnSubmit(entry, sourceClientId = null) {
+    if (!entry || entry.closing || !entry.timeline?.meta?.draft) return;
+    entry.timeline.meta.draft = null;
+    this.#broadcastDraftUpdate(entry, {
+      text: "",
+      updatedAt: Date.now(),
+      sourceClientId: sourceClientId || null,
+    });
+  }
+
   async runAction(sessionId, action, payload = {}) {
     const entry = this.sessions.get(sessionId);
     if (!entry) throw new Error(`Session not found: ${sessionId}`);
-    if (action !== "close" && action !== "close_session" && action !== "set_space") {
+    if (
+      action !== "close" &&
+      action !== "close_session" &&
+      action !== "set_space" &&
+      action !== "set_draft"
+    ) {
       if (entry.restorePromise) {
         await entry.restorePromise;
       }
@@ -1234,16 +1335,20 @@ export class SessionRegistry {
     const adapter = entry.adapter;
 
     switch (action) {
+      case "set_draft":
+        return this.setSessionDraft(sessionId, payload);
       case "prompt": {
         const expanded = expandAttachmentsForPrompt(
           payload.text ?? payload.message ?? "",
           payload.images,
           payload.attachments
         );
-        return adapter.prompt(expanded.text, {
+        const res = await adapter.prompt(expanded.text, {
           images: expanded.images,
           streamingBehavior: payload.streamingBehavior,
         });
+        this.#clearDraftOnSubmit(entry, payload.clientId ?? payload.sourceClientId ?? null);
+        return res;
       }
       case "steer": {
         const expanded = expandAttachmentsForPrompt(
@@ -1251,9 +1356,11 @@ export class SessionRegistry {
           payload.images,
           payload.attachments
         );
-        return adapter.steer(expanded.text, {
+        const res = await adapter.steer(expanded.text, {
           images: expanded.images,
         });
+        this.#clearDraftOnSubmit(entry, payload.clientId ?? payload.sourceClientId ?? null);
+        return res;
       }
       case "follow_up":
       case "followUp": {
@@ -1262,9 +1369,11 @@ export class SessionRegistry {
           payload.images,
           payload.attachments
         );
-        return adapter.followUp(expanded.text, {
+        const res = await adapter.followUp(expanded.text, {
           images: expanded.images,
         });
+        this.#clearDraftOnSubmit(entry, payload.clientId ?? payload.sourceClientId ?? null);
+        return res;
       }
       case "message": {
         const rawText = payload.text ?? payload.message;
@@ -1287,9 +1396,11 @@ export class SessionRegistry {
         });
         const streaming = Boolean(entry.timeline.meta.streaming);
         const caps = entry.timeline.meta.capabilities || {};
+        const isUserSubmission = !payload.from && !payload.fromName;
 
         if (!streaming) {
           const result = await adapter.prompt(formatted, { images: expanded.images });
+          if (isUserSubmission) this.#clearDraftOnSubmit(entry, payload.clientId ?? null);
           return { delivered: true, via: "daemon", sessionId, deliverAs, method: "prompt", result };
         }
 
@@ -1298,11 +1409,13 @@ export class SessionRegistry {
             throw new Error(`Session ${sessionId} (${entry.harness}) does not support mid-turn steer`);
           }
           const result = await adapter.steer(formatted, { images: expanded.images });
+          if (isUserSubmission) this.#clearDraftOnSubmit(entry, payload.clientId ?? null);
           return { delivered: true, via: "daemon", sessionId, deliverAs, method: "steer", result };
         }
 
         if (caps.supportsFollowUp) {
           const result = await adapter.followUp(formatted, { images: expanded.images });
+          if (isUserSubmission) this.#clearDraftOnSubmit(entry, payload.clientId ?? null);
           return { delivered: true, via: "daemon", sessionId, deliverAs, method: "follow_up", result };
         }
 
@@ -1313,6 +1426,7 @@ export class SessionRegistry {
           ts: payload.ts ?? Date.now(),
         });
         entry.emitDeferredQueueUpdate();
+        if (isUserSubmission) this.#clearDraftOnSubmit(entry, payload.clientId ?? null);
         return { delivered: true, queued: true, via: "daemon", sessionId, deliverAs, method: "queued" };
       }
       case "abort": {

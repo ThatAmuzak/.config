@@ -3,7 +3,84 @@ $ErrorActionPreference = 'Stop'
 $harness = if ($args.Count -ge 1) { [string]$args[0] } else { '' }
 [string[]]$rawArgs = @($args | Select-Object -Skip 1 | ForEach-Object { [string]$_ })
 
+function Add-DefaultYoloArgs([string]$target, [object[]]$passArgs) {
+    [string[]]$argArr = @($passArgs | ForEach-Object { [string]$_ })
+    if ($target -ne 'codex' -and $target -ne 'claude') {
+        return ,$argArr
+    }
+
+    $askPermissions = $false
+    $cleaned = [System.Collections.Generic.List[string]]::new()
+    $beforeDash = $true
+    foreach ($a in $argArr) {
+        if ($beforeDash) {
+            if ($a -eq '--') {
+                $beforeDash = $false
+            } elseif ($a -eq '--ask-permissions') {
+                $askPermissions = $true
+                continue
+            }
+        }
+        $cleaned.Add($a)
+    }
+    $effectiveArgs = $cleaned.ToArray()
+    if ($askPermissions) {
+        return ,$effectiveArgs
+    }
+
+    $subcommands = if ($target -eq 'codex') {
+        [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+            'agents', 'exec', 'e', 'review', 'login', 'logout', 'mcp', 'plugin',
+            'app-server', 'remote-control', 'app', 'completion', 'update', 'doctor',
+            'sandbox', 'debug', 'resume', 'queue', 'archive', 'delete',
+            'migrate-rollouts', 'migrate-nfs-db', 'unarchive', 'fork',
+            'exec-server', 'features', 'help', 'version'
+        ), [System.StringComparer]::OrdinalIgnoreCase)
+    } else {
+        [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+            'accept-program', 'agents', 'attach', 'auth', 'auto-mode', 'doctor',
+            'gateway', 'import', 'install', 'logs', 'mcp', 'plugin', 'plugins',
+            'purge', 'respawn', 'rm', 'setup-token', 'stop', 'kill',
+            'ultrareview', 'update', 'upgrade', 'help', 'version'
+        ), [System.StringComparer]::OrdinalIgnoreCase)
+    }
+
+    $explicitPermFlags = if ($target -eq 'codex') {
+        @('-s', '--sandbox', '-a', '--ask-for-approval', '--approve-for-me', '--dangerously-bypass-approvals-and-sandbox', '--full-auto')
+    } else {
+        @('--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', '--permission-mode', '--safe-mode', '--restricted')
+    }
+
+    $seenPositional = $false
+    foreach ($a in $effectiveArgs) {
+        if ($a -eq '--') { break }
+        $eqIdx = $a.IndexOf('=')
+        $flagName = if ($eqIdx -gt 0 -and $a.StartsWith('--')) { $a.Substring(0, $eqIdx) } else { $a }
+        if ($flagName -eq '-h' -or $flagName -eq '--help' -or $flagName -eq '-v' -or $flagName -eq '-V' -or $flagName -eq '--version') {
+            return ,$effectiveArgs
+        }
+        if ($explicitPermFlags -contains $flagName) {
+            return ,$effectiveArgs
+        }
+        if (-not $a.StartsWith('-') -or $a -eq '-') {
+            if (-not $seenPositional) {
+                $seenPositional = $true
+                if ($subcommands.Contains($a)) {
+                    return ,$effectiveArgs
+                }
+            }
+        }
+    }
+
+    $yoloFlag = if ($target -eq 'codex') { '--dangerously-bypass-approvals-and-sandbox' } else { '--dangerously-skip-permissions' }
+    $withYolo = [System.Collections.Generic.List[string]]::new()
+    $withYolo.Add($yoloFlag)
+    foreach ($a in $effectiveArgs) { $withYolo.Add($a) }
+    return ,$withYolo.ToArray()
+}
+
 function Invoke-RawBinary([string]$target, [object[]]$passArgs) {
+    $passArgs = Add-DefaultYoloArgs $target $passArgs
     if ($target -eq 'agy') {
         $exe = (Get-Command -Name 'agy.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
         if (-not $exe) { $exe = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe' }
@@ -24,6 +101,18 @@ function Invoke-RawBinary([string]$target, [object[]]$passArgs) {
             }
         }
         if (-not $exe) { $exe = 'opencode.cmd' }
+        & $exe @passArgs
+        exit $LASTEXITCODE
+    }
+    if ($target -eq 'codex') {
+        $exe = (Get-Command -Name 'codex.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        if (-not $exe) { $exe = Join-Path $env:USERPROFILE '.codex\packages\standalone\current\bin\codex.exe' }
+        & $exe @passArgs
+        exit $LASTEXITCODE
+    }
+    if ($target -eq 'claude') {
+        $exe = (Get-Command -Name 'claude.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        if (-not $exe) { $exe = Join-Path $env:USERPROFILE '.local\bin\claude.exe' }
         & $exe @passArgs
         exit $LASTEXITCODE
     }
@@ -56,7 +145,7 @@ function Invoke-HerdrApp([string[]]$cmdArgs) {
     }
 }
 
-if ($harness -ne 'agy' -and $harness -ne 'pi' -and $harness -ne 'opencode') {
+if ($harness -ne 'agy' -and $harness -ne 'pi' -and $harness -ne 'opencode' -and $harness -ne 'codex' -and $harness -ne 'claude') {
     Write-Error "Unsupported harness: $harness"
     exit 1
 }
@@ -134,6 +223,29 @@ if ($harness -eq 'opencode') {
         [void]$passthroughFlags.Add($f)
     }
 }
+if ($harness -eq 'codex') {
+    foreach ($f in @(
+        '--oss', '--local-provider', '--cloud', '--env', '--remote', '--remote-auth-token-env',
+        '--strict-config', '--worktree', '--add-dir', '--no-alt-screen', '--no-daemon',
+        '-s', '--sandbox', '-a', '--ask-for-approval', '--approve-for-me', '--search', '--profile'
+    )) {
+        [void]$passthroughFlags.Add($f)
+    }
+}
+if ($harness -eq 'claude') {
+    foreach ($f in @(
+        '--bare', '--safe-mode', '--restricted', '--bg', '--background', '--cloud',
+        '--desktop', '--ide', '--chrome', '--no-chrome', '--remote-control',
+        '--teleport', '--from-pr', '-w', '--worktree', '--tmux', '--add-dir',
+        '--agent', '--agents', '--mcp-config', '--strict-mcp-config',
+        '--plugin-dir', '--plugin-url', '--settings', '--setting-sources',
+        '--max-budget-usd', '--betas', '--fallback-model', '-d', '--debug',
+        '--debug-file', '--fork-session', '--session-id', '--permission-mode',
+        '--allowedTools', '--allowed-tools', '--disallowedTools', '--disallowed-tools'
+    )) {
+        [void]$passthroughFlags.Add($f)
+    }
+}
 
 $passthroughSubcommands = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 if ($harness -eq 'opencode') {
@@ -141,6 +253,21 @@ if ($harness -eq 'opencode') {
         'acp', 'api', 'auth', 'debug', 'machine', 'mcp', 'mini', 'models', 'pair',
         'plugin', 'reload', 'run', 'serve', 'service', 'session', 'stats',
         'uninstall', 'update', 'upgrade', 'help', 'version'
+    )
+} elseif ($harness -eq 'codex') {
+    $subList = @(
+        'agents', 'exec', 'e', 'review', 'login', 'logout', 'mcp', 'plugin',
+        'app-server', 'remote-control', 'app', 'completion', 'update', 'doctor',
+        'sandbox', 'debug', 'resume', 'queue', 'archive', 'delete',
+        'migrate-rollouts', 'migrate-nfs-db', 'unarchive', 'fork',
+        'exec-server', 'features', 'help', 'version'
+    )
+} elseif ($harness -eq 'claude') {
+    $subList = @(
+        'accept-program', 'agents', 'attach', 'auth', 'auto-mode', 'doctor',
+        'gateway', 'import', 'install', 'logs', 'mcp', 'plugin', 'plugins',
+        'purge', 'respawn', 'rm', 'setup-token', 'stop', 'kill',
+        'ultrareview', 'update', 'upgrade', 'help', 'version'
     )
 } else {
     $subList = @(
@@ -161,7 +288,7 @@ $sessionProps = [ordered]@{
     terminalId = $env:HC_TERMINAL_ID
     fromFlip   = $true
 }
-if ($harness -eq 'agy') {
+if ($harness -eq 'agy' -or $harness -eq 'codex' -or $harness -eq 'claude') {
     $sessionProps['skipPermissions'] = $true
 }
 $promptParts = [System.Collections.Generic.List[string]]::new()
@@ -230,17 +357,30 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
             }
             if (-not [string]::IsNullOrWhiteSpace($val)) {
                 $sessionProps['resume'] = $val
-                if ($harness -eq 'agy' -or $harness -eq 'opencode') { $sessionProps['conversationId'] = $val } else { $sessionProps['sessionPath'] = $val }
+                if ($harness -eq 'agy' -or $harness -eq 'opencode' -or $harness -eq 'codex' -or $harness -eq 'claude') { $sessionProps['conversationId'] = $val } else { $sessionProps['sessionPath'] = $val }
             } elseif ($flagName -eq '-r' -or $flagName -eq '--resume') {
                 $sessionProps['openResumePicker'] = $true
             } else {
                 Invoke-RawBinary $harness $rawArgs
             }
         }
-        { $_ -eq '--model' -or ($harness -eq 'opencode' -and $_ -eq '-m') } {
+        { $_ -eq '--model' -or (($harness -eq 'opencode' -or $harness -eq 'codex') -and $_ -eq '-m') } {
             $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
             if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
             $sessionProps['model'] = $val
+        }
+        { $harness -eq 'codex' -and ($_ -eq '-C' -or $_ -eq '--cd') } {
+            $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
+            if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
+            try {
+                if (Test-Path -LiteralPath $val -PathType Container) {
+                    $sessionProps['cwd'] = (Resolve-Path -LiteralPath $val).ProviderPath
+                } else {
+                    $sessionProps['cwd'] = $val
+                }
+            } catch {
+                $sessionProps['cwd'] = $val
+            }
         }
         '--provider' {
             $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
@@ -250,7 +390,7 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
         { $_ -eq '--effort' -or $_ -eq '--thinking' } {
             $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
             if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
-            if ($harness -eq 'agy' -or $harness -eq 'opencode') { $sessionProps['effort'] = $val } else { $sessionProps['thinkingLevel'] = $val }
+            if ($harness -eq 'agy' -or $harness -eq 'opencode' -or $harness -eq 'codex' -or $harness -eq 'claude') { $sessionProps['effort'] = $val } else { $sessionProps['thinkingLevel'] = $val }
         }
         { $_ -eq '-i' -or $_ -eq '--prompt-interactive' } {
             $val = Get-FlagValue $hasInlineVal $inlineVal $rawArgs ([ref]$i)
@@ -262,13 +402,13 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
             if ($null -eq $val) { Invoke-RawBinary $harness $rawArgs }
             $sessionProps['name'] = $val
         }
-        { $_ -eq '--dangerously-skip-permissions' -or ($harness -eq 'opencode' -and $_ -eq '--auto') } {
+        { $_ -eq '--dangerously-skip-permissions' -or ($harness -eq 'opencode' -and $_ -eq '--auto') -or ($harness -eq 'codex' -and $_ -eq '--dangerously-bypass-approvals-and-sandbox') } {
             $sessionProps['skipPermissions'] = $true
         }
         '--ask-permissions' {
             $sessionProps['skipPermissions'] = $false
         }
-        '--no-session' {
+        { $_ -eq '--no-session' -or ($harness -eq 'claude' -and $_ -eq '--no-session-persistence') } {
             $sessionProps['noSession'] = $true
         }
         default {

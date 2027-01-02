@@ -2,11 +2,10 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { attachJsonlLineReader } from "../jsonl.mjs";
 import { discoverStartupContext } from "../discovery.mjs";
+import { attachJsonlLineReader } from "../jsonl.mjs";
 import {
   extractMediaForToolRead,
-  extractMediaFromContent,
   extractMediaFromPromptImages,
   mergeMediaLists,
 } from "../media.mjs";
@@ -16,17 +15,39 @@ import {
   formatError,
 } from "../protocol.mjs";
 import {
+  buildElicitationResponse,
+  buildPermissionMessage,
+  buildPermissionResponse,
+  buildPromptBlocks,
+  createReplayCollector,
+  extractChunkText,
+  extractContentMedia,
+  extractContentText,
+  extractDiffs,
+  extractExitCode,
+  extractFilePath,
+  extractRawOutputText,
+  extractToolArgs,
+  mapStopReason,
+  normalizeAcpCommand as normalizeCommand,
+} from "./acp-utils.mjs";
+import {
   buildChildEnv,
   buildMediaCtx,
+  createMessageIdPrefix,
   createStderrRingBuffer,
-  forceKillTree,
-  waitForExit,
+  normalizeWindowsDrivePath,
+  recordField,
+  stringField,
+  terminateChildProcess,
   zeroUsageTotals,
 } from "./process-utils.mjs";
 
+export const normalizeAcpPath = normalizeWindowsDrivePath;
+
 const AGY_CAPABILITIES = Object.freeze({
   streamsThinking: true,
-  supportsSteer: false,
+  supportsSteer: true,
   supportsFollowUp: false,
   reportsCost: false,
   reportsCacheHit: true,
@@ -52,95 +73,147 @@ const FILE_MUTATION_TOOLS = new Set([
   "multi_replace_file_content",
 ]);
 
-function stringField(value) {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function recordField(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
-
-// agy on Windows sometimes emits POSIX-prefixed drive paths like "/C:/Users/...".
-export function normalizeAcpPath(rawPath) {
-  if (typeof rawPath !== "string") return null;
-  const trimmed = rawPath.trim();
-  if (!trimmed) return null;
-  const winDrive = /^\/([A-Za-z]:[\\/].*)$/.exec(trimmed);
-  return winDrive ? winDrive[1] : trimmed;
-}
-
 function stripProviderPrefix(modelId) {
   if (typeof modelId !== "string") return "";
   const trimmed = modelId.trim();
   if (!trimmed) return "";
-  return trimmed.replace(/^(?:agy|antigravity)\//i, "");
+  return trimmed.replace(/^(?:agy|antigravity)[:/]/i, "").trim();
 }
 
 const EFFORT_LEVEL_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const EFFORT_ID_SUFFIX_RE = /^(.*?)[-_](off|minimal|low|medium|high|xhigh|max)$/i;
 const EFFORT_NAME_SUFFIX_RE = /^(.*?)\s*\((off|minimal|low|medium|high|xhigh|max)\)\s*$/i;
 
-function parseModelEffort(model) {
+function compareEffortLevels(a, b) {
+  const ai = EFFORT_LEVEL_ORDER.indexOf(a);
+  const bi = EFFORT_LEVEL_ORDER.indexOf(b);
+  if (ai !== -1 && bi !== -1) return ai - bi;
+  if (ai !== -1) return -1;
+  if (bi !== -1) return 1;
+  return a.localeCompare(b);
+}
+
+function slugifyModelName(name) {
+  return String(name || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+export function parseAgyModelEffort(model) {
   const id = stringField(model?.id);
-  if (id) {
-    const idMatch = EFFORT_ID_SUFFIX_RE.exec(id);
-    if (idMatch && idMatch[1]) {
-      return { source: "id", base: idMatch[1].toLowerCase(), level: idMatch[2].toLowerCase() };
-    }
-  }
   const name = stringField(model?.name);
-  if (name) {
-    const nameMatch = EFFORT_NAME_SUFFIX_RE.exec(name);
-    if (nameMatch && nameMatch[1].trim()) {
-      return {
-        source: "name",
-        base: nameMatch[1].trim().toLowerCase(),
-        level: nameMatch[2].toLowerCase(),
-      };
-    }
-  }
-  return null;
-}
+  const idMatch = id ? EFFORT_ID_SUFFIX_RE.exec(id) : null;
+  const nameMatch = name ? EFFORT_NAME_SUFFIX_RE.exec(name) : null;
 
-function findEffortSiblings(currentModelId, rawModels) {
-  const siblings = new Map();
-  if (!currentModelId || !Array.isArray(rawModels) || rawModels.length === 0) {
-    return { siblings, levels: [], currentLevel: null };
-  }
-  const currentEntry = rawModels.find((m) => m.id === currentModelId) || {
-    id: currentModelId,
-    name: currentModelId,
+  const hasIdEffort = Boolean(idMatch && idMatch[1]);
+  const hasNameEffort = Boolean(nameMatch && nameMatch[1].trim());
+  if (!hasIdEffort && !hasNameEffort) return null;
+
+  const level = (hasIdEffort ? idMatch[2] : nameMatch[2]).toLowerCase();
+  const baseId = hasIdEffort ? idMatch[1] : slugifyModelName(nameMatch[1]) || id;
+  const baseName = hasNameEffort ? nameMatch[1].trim() : name || baseId;
+  return {
+    baseId,
+    baseKey: baseId.toLowerCase(),
+    baseName,
+    level,
+    hasIdEffort,
+    hasNameEffort,
   };
-  const parsed = parseModelEffort(currentEntry);
-  if (!parsed) {
-    return { siblings, levels: [], currentLevel: null };
-  }
-  for (const m of rawModels) {
-    const candidate = parseModelEffort(m);
-    if (!candidate) continue;
-    if (candidate.source !== parsed.source || candidate.base !== parsed.base) continue;
-    if (!siblings.has(candidate.level)) {
-      siblings.set(candidate.level, m.id);
-    }
-  }
-  if (!siblings.has(parsed.level) && rawModels.some((m) => m.id === currentModelId)) {
-    siblings.set(parsed.level, currentModelId);
-  }
-  const levels = Array.from(siblings.keys()).sort((a, b) => {
-    const ai = EFFORT_LEVEL_ORDER.indexOf(a);
-    const bi = EFFORT_LEVEL_ORDER.indexOf(b);
-    if (ai !== -1 && bi !== -1) return ai - bi;
-    if (ai !== -1) return -1;
-    if (bi !== -1) return 1;
-    return a.localeCompare(b);
-  });
-  return { siblings, levels, currentLevel: parsed.level };
 }
 
-function extractChunkText(content) {
-  if (typeof content === "string") return content;
-  const rec = recordField(content);
-  return typeof rec.text === "string" ? rec.text : "";
+/**
+ * Groups raw agy model entries (which often bake effort into modelId/name such as
+ * `gemini-4-neon-high` / `Gemini Neon (High)`) into clean base model families with
+ * separate sorted effort levels and internal sibling wire-ID lookup maps.
+ */
+export function groupAgyModelFamilies(rawModels, { hasNativeThoughtLevel = false } = {}) {
+  const entries = Array.isArray(rawModels) ? rawModels : [];
+  if (entries.length === 0) {
+    return { families: [], byBaseKey: new Map(), byRawId: new Map() };
+  }
+
+  // First pass: collect candidate groups by parsed baseKey so we know which families have >=2 levels.
+  const parsedEntries = entries.map((raw) => ({
+    raw,
+    parsed: parseAgyModelEffort(raw),
+  }));
+  const candidateCounts = new Map();
+  for (const { parsed } of parsedEntries) {
+    if (!parsed) continue;
+    let set = candidateCounts.get(parsed.baseKey);
+    if (!set) {
+      set = new Set();
+      candidateCounts.set(parsed.baseKey, set);
+    }
+    set.add(parsed.level);
+  }
+
+  const families = [];
+  const byBaseKey = new Map();
+  const byRawId = new Map();
+
+  for (const { raw, parsed } of parsedEntries) {
+    const rawId = stringField(raw?.id);
+    if (!rawId) continue;
+    const rawName = stringField(raw?.name) || rawId;
+
+    const distinctLevels = parsed ? candidateCounts.get(parsed.baseKey)?.size || 0 : 0;
+    const treatAsEffortVariant = Boolean(
+      parsed && (distinctLevels >= 2 || hasNativeThoughtLevel || parsed.hasNameEffort)
+    );
+
+    const familyId = treatAsEffortVariant ? parsed.baseId : rawId;
+    const familyKey = familyId.toLowerCase();
+    const familyName = treatAsEffortVariant ? parsed.baseName : rawName;
+
+    let family = byBaseKey.get(familyKey);
+    if (!family) {
+      family = {
+        id: familyId,
+        key: familyKey,
+        name: familyName,
+        siblings: new Map(),
+        levels: [],
+        rawIds: new Set(),
+      };
+      byBaseKey.set(familyKey, family);
+      families.push(family);
+    } else if (family.name === family.id && familyName !== familyId) {
+      family.name = familyName;
+    }
+
+    family.rawIds.add(rawId);
+    if (treatAsEffortVariant) {
+      if (!family.siblings.has(parsed.level)) {
+        family.siblings.set(parsed.level, rawId);
+      }
+      byRawId.set(rawId.toLowerCase(), { family, level: parsed.level, rawId });
+    } else {
+      byRawId.set(rawId.toLowerCase(), { family, level: null, rawId });
+    }
+  }
+
+  for (const family of families) {
+    family.levels = Array.from(family.siblings.keys()).sort(compareEffortLevels);
+  }
+
+  return { families, byBaseKey, byRawId };
+}
+
+function chooseDefaultEffort(levels, preferred = null) {
+  if (!Array.isArray(levels) || levels.length === 0) return null;
+  if (preferred) {
+    const hit = levels.find((l) => l.toLowerCase() === String(preferred).toLowerCase());
+    if (hit) return hit;
+  }
+  for (const candidate of ["medium", "high", "low"]) {
+    const hit = levels.find((l) => l === candidate);
+    if (hit) return hit;
+  }
+  return levels[0];
 }
 
 function extractToolName(update, fallbackName = null) {
@@ -159,109 +232,6 @@ function extractToolName(update, fallbackName = null) {
     if (match) return match[1];
   }
   return fallbackName ?? stringField(update.kind) ?? "tool";
-}
-
-function extractToolArgs(update) {
-  if (stringField(update.name) === "call_mcp_tool") {
-    const wrapped = recordField(update.rawInput).Arguments;
-    if (wrapped && typeof wrapped === "object" && !Array.isArray(wrapped)) {
-      return wrapped;
-    }
-  }
-  if (update.args && typeof update.args === "object" && !Array.isArray(update.args)) {
-    return update.args;
-  }
-  const rawInput = recordField(update.rawInput);
-  if (rawInput.arguments && typeof rawInput.arguments === "object" && !Array.isArray(rawInput.arguments)) {
-    return rawInput.arguments;
-  }
-  return rawInput;
-}
-
-function extractDiffs(content) {
-  if (!Array.isArray(content)) return [];
-  const diffs = [];
-  for (const entry of content) {
-    const rec = recordField(entry);
-    if (rec.type !== "diff") continue;
-    const diffPath = normalizeAcpPath(rec.path);
-    const newText = typeof rec.newText === "string" ? rec.newText : undefined;
-    if (!diffPath || newText === undefined) continue;
-    const diff = { path: diffPath, newText };
-    if (typeof rec.oldText === "string") diff.oldText = rec.oldText;
-    diffs.push(diff);
-  }
-  return diffs;
-}
-
-function extractContentText(content) {
-  if (!Array.isArray(content)) return undefined;
-  const parts = [];
-  for (const entry of content) {
-    const rec = recordField(entry);
-    if (rec.type === "diff") continue;
-    const inner = recordField(rec.content ?? rec);
-    if (typeof inner.text === "string" && inner.text.length > 0) {
-      parts.push(inner.text);
-    }
-  }
-  return parts.length > 0 ? parts.join("\n") : undefined;
-}
-
-function extractRawOutputText(rawOutput) {
-  if (typeof rawOutput === "string" && rawOutput.length > 0) return rawOutput;
-  const rec = recordField(rawOutput);
-  return stringField(rec.output) ?? stringField(rec.text);
-}
-
-function extractExitCode(rawOutput) {
-  const rec = recordField(rawOutput);
-  const code = rec.exit_code ?? rec.exitCode;
-  return typeof code === "number" && Number.isInteger(code) ? code : null;
-}
-
-function extractFilePath(update, args, diffs) {
-  if (Array.isArray(update.locations) && update.locations.length > 0) {
-    const locPath = normalizeAcpPath(recordField(update.locations[0]).path);
-    if (locPath) return locPath;
-  }
-  const argObj = recordField(args);
-  for (const key of ["path", "Path", "file_path", "TargetFile", "file"]) {
-    const candidate = normalizeAcpPath(argObj[key]);
-    if (candidate) return candidate;
-  }
-  if (Array.isArray(diffs) && diffs.length > 0 && diffs[0].path) {
-    return diffs[0].path;
-  }
-  return null;
-}
-
-function normalizeCommand(cmd) {
-  const rec = recordField(cmd);
-  const name = stringField(rec.name);
-  if (!name) return null;
-  return {
-    name,
-    description: typeof rec.description === "string" ? rec.description : "",
-    source: "native",
-    scope: null,
-    path: null,
-  };
-}
-
-function buildPermissionMessage(toolCall) {
-  const tc = recordField(toolCall);
-  const parts = [];
-  if (typeof tc.kind === "string" && tc.kind) parts.push(`Kind: ${tc.kind}`);
-  const filePath = extractFilePath(tc, tc.rawInput, []);
-  if (filePath) parts.push(`Path: ${filePath}`);
-  if (tc.rawInput && typeof tc.rawInput === "object") {
-    const cmd = tc.rawInput.CommandLine ?? tc.rawInput.command;
-    if (typeof cmd === "string" && cmd.trim()) {
-      parts.push(`Command: ${cmd.trim()}`);
-    }
-  }
-  return parts.join("\n");
 }
 
 function normalizePromptUsage(raw) {
@@ -284,23 +254,6 @@ function normalizePromptUsage(raw) {
     totalTokens,
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
   };
-}
-
-function mapStopReason(stopReason) {
-  switch (stopReason) {
-    case "end_turn":
-      return { aborted: false, error: null };
-    case "cancelled":
-      return { aborted: true, error: null };
-    case "max_tokens":
-      return { aborted: false, error: "Response hit the token cap" };
-    case "refusal":
-      return { aborted: false, error: "Model refused the request" };
-    case "max_turn_requests":
-      return { aborted: false, error: "Turn exceeded the request limit" };
-    default:
-      return { aborted: false, error: null };
-  }
 }
 
 function buildSpawnSpec(config, internal = {}) {
@@ -326,233 +279,6 @@ function translateRpcError(method, err) {
   return err instanceof Error ? err : new Error(`ACP ${method} failed: ${String(err)}`);
 }
 
-function buildPromptBlocks(text, images = []) {
-  const blocks = [];
-  if (typeof text === "string" && text.length > 0) {
-    blocks.push({ type: "text", text });
-  }
-  if (Array.isArray(images)) {
-    for (const img of images) {
-      if (img && typeof img.data === "string" && typeof img.mimeType === "string") {
-        blocks.push({ type: "image", data: img.data, mimeType: img.mimeType });
-      }
-    }
-  }
-  if (blocks.length === 0) {
-    blocks.push({ type: "text", text: "" });
-  }
-  return blocks;
-}
-
-function extractContentMedia(content, mediaCtx = {}) {
-  if (!content) return [];
-  return extractMediaFromContent(content, mediaCtx);
-}
-
-function createReplayCollector(mediaCtx = {}) {
-  const items = [];
-  const toolsById = new Map();
-  let currentAssistant = null;
-  let currentStepId = null;
-
-  const flushAssistant = () => {
-    if (!currentAssistant) return;
-    currentAssistant.done = true;
-    currentAssistant.thinking = currentAssistant.blocks
-      .filter((b) => b.type === "thinking")
-      .map((b) => b.text)
-      .join("\n");
-    currentAssistant.text = currentAssistant.blocks
-      .filter((b) => b.type === "text")
-      .map((b) => b.text)
-      .join("");
-    currentAssistant = null;
-    currentStepId = null;
-  };
-
-  const ensureAssistant = (stepId, blockType) => {
-    if (!currentAssistant || (stepId && currentStepId && stepId !== currentStepId)) {
-      flushAssistant();
-      currentAssistant = {
-        id: `hist-asst-${items.length}`,
-        role: "assistant",
-        blocks: [{ type: blockType, text: "" }],
-        text: "",
-        thinking: "",
-        done: true,
-        stopReason: null,
-        ts: Date.now(),
-      };
-      currentStepId = stepId || null;
-      items.push(currentAssistant);
-    }
-    const blocks = currentAssistant.blocks;
-    const last = blocks[blocks.length - 1];
-    if (!last || last.type !== blockType) {
-      blocks.push({ type: blockType, text: "" });
-    }
-    return blocks[blocks.length - 1];
-  };
-
-  return {
-    push(update) {
-      const u = recordField(update);
-      const kind = u.sessionUpdate;
-      if (kind === "user_message_chunk") {
-        flushAssistant();
-        const text = extractChunkText(u.content);
-        const media = extractContentMedia(u.content, mediaCtx);
-        const prev = items[items.length - 1];
-        if (prev && prev.role === "user" && prev.replay) {
-          prev.text += text;
-          if (media.length > 0) prev.media = mergeMediaLists(prev.media, media);
-        } else {
-          const userItem = {
-            id: `hist-user-${items.length}`,
-            role: "user",
-            text,
-            replay: true,
-            ts: Date.now(),
-          };
-          if (media.length > 0) userItem.media = media;
-          items.push(userItem);
-        }
-        return;
-      }
-      if (kind === "agent_message_chunk") {
-        const delta = extractChunkText(u.content);
-        const media = extractContentMedia(u.content, mediaCtx);
-        if (!delta && media.length === 0) return;
-        if (delta) {
-          const block = ensureAssistant(stringField(u.messageId), "text");
-          block.text += delta;
-        }
-        if (media.length > 0) {
-          if (!currentAssistant) {
-            ensureAssistant(stringField(u.messageId), "text");
-            currentAssistant.blocks = currentAssistant.blocks.filter((b) => b.type !== "text" || b.text);
-          }
-          for (const m of media) {
-            currentAssistant.blocks.push({ type: m.kind, media: m });
-          }
-          currentAssistant.media = mergeMediaLists(currentAssistant.media, media);
-        }
-        return;
-      }
-      if (kind === "agent_thought_chunk") {
-        const delta = extractChunkText(u.content);
-        if (!delta) return;
-        const block = ensureAssistant(stringField(u.messageId), "thinking");
-        block.text += delta;
-        return;
-      }
-      if (kind === "tool_call") {
-        flushAssistant();
-        const toolCallId = stringField(u.toolCallId);
-        if (!toolCallId) return;
-        const toolName = extractToolName(u);
-        const args = extractToolArgs(u);
-        const diffs = extractDiffs(u.content);
-        const filePath = extractFilePath(u, args, diffs);
-        const isError = u.status === "failed";
-        const media = mergeMediaLists(
-          extractContentMedia(u.content, mediaCtx),
-          extractMediaForToolRead({ toolName, filePath, args, isError, mediaCtx })
-        );
-        const item = {
-          id: toolCallId,
-          role: "tool",
-          toolCallId,
-          toolName,
-          args,
-          status: u.status === "completed" ? "done" : isError ? "error" : "running",
-          output: extractContentText(u.content) ?? extractRawOutputText(u.rawOutput) ?? "",
-          diffs,
-          isError,
-          exitCode: extractExitCode(u.rawOutput),
-          durationMs: null,
-          filePath,
-          ts: Date.now(),
-        };
-        if (media.length > 0) item.media = media;
-        toolsById.set(toolCallId, item);
-        items.push(item);
-        return;
-      }
-      if (kind === "tool_call_update") {
-        const toolCallId = stringField(u.toolCallId);
-        if (!toolCallId) return;
-        let item = toolsById.get(toolCallId);
-        if (!item) {
-          const args = extractToolArgs(u);
-          const diffs = extractDiffs(u.content);
-          item = {
-            id: toolCallId,
-            role: "tool",
-            toolCallId,
-            toolName: extractToolName(u),
-            args,
-            status: "running",
-            output: "",
-            diffs,
-            isError: false,
-            exitCode: null,
-            durationMs: null,
-            filePath: extractFilePath(u, args, diffs),
-            ts: Date.now(),
-          };
-          toolsById.set(toolCallId, item);
-          items.push(item);
-        }
-        const extractedArgs = extractToolArgs(u);
-        if (Object.keys(extractedArgs).length > 0) {
-          item.args = extractedArgs;
-        }
-        const nextName = extractToolName(u, item.toolName);
-        if (nextName) item.toolName = nextName;
-        const diffs = extractDiffs(u.content);
-        if (diffs.length > 0) item.diffs = diffs;
-        const nextPath = extractFilePath(u, item.args, item.diffs);
-        if (nextPath) item.filePath = nextPath;
-        const isUpdateError = u.status === "failed";
-        const contentMedia = extractContentMedia(u.content, mediaCtx);
-        const readMedia = extractMediaForToolRead({
-          toolName: item.toolName,
-          filePath: item.filePath,
-          args: item.args,
-          isError: isUpdateError,
-          mediaCtx,
-        });
-        const mergedMedia = mergeMediaLists(item.media, mergeMediaLists(contentMedia, readMedia));
-        if (mergedMedia.length > 0) item.media = mergedMedia;
-        const output = extractContentText(u.content) ?? extractRawOutputText(u.rawOutput);
-        if (output !== undefined) item.output = output;
-        const exitCode = extractExitCode(u.rawOutput);
-        if (exitCode !== null) item.exitCode = exitCode;
-        if (u.status === "completed") {
-          item.status = "done";
-          item.isError = false;
-        } else if (u.status === "failed") {
-          const rawText = extractRawOutputText(u.rawOutput);
-          if (rawText && rawText.includes("approved but never executed")) return;
-          item.status = "error";
-          item.isError = true;
-        }
-      }
-    },
-    finish() {
-      flushAssistant();
-      return items.map((it) => {
-        if (it.replay) {
-          const { replay: _replay, ...clean } = it;
-          return clean;
-        }
-        return it;
-      });
-    },
-  };
-}
-
 export class AgyAcpAdapter {
   constructor({ id, cwd, config, options = {}, internal = {}, onEvent, onFileEdited }) {
     this.id = id;
@@ -575,20 +301,28 @@ export class AgyAcpAdapter {
     this.exitPromise = null;
 
     this.rpcSeq = 0;
+    this.msgIdPrefix = createMessageIdPrefix();
     this.messageSeq = 0;
     this.turnEpoch = 0;
     this.streaming = false;
-    this.activeTurnPromise = null;
+    this.inFlightPrompts = 0;
+    this.activeTurnPromises = new Set();
     this.turnStartMs = null;
     this.turnAborted = false;
+    this.turnLastStopReason = null;
+    this.turnLastError = null;
 
     this.nativeSessionId = null;
     this.sessionName = options.name ? String(options.name).trim() : null;
     this.currentModel = null;
     this.baseModelId = null;
+    this.activeWireModelId = null;
     this.thinkingLevel = null;
     this.currentMode = null;
     this.rawAvailableModels = [];
+    this.modelFamilies = [];
+    this.modelFamilyByBaseKey = new Map();
+    this.modelFamilyByRawId = new Map();
     this.availableModels = [];
     this.availableThinkingLevels = [];
     this.hasNativeThoughtLevel = false;
@@ -733,31 +467,54 @@ export class AgyAcpAdapter {
     this.turnEpoch += 1;
     const epoch = this.turnEpoch;
     this.streaming = true;
+    this.inFlightPrompts = 0;
     this.turnAborted = false;
+    this.turnLastStopReason = null;
+    this.turnLastError = null;
     this.turnStartMs = performance.now();
 
     this.onEvent({
       type: "user_message",
-      messageId: `user-${++this.messageSeq}`,
+      messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
       text: messageText,
       ...(media.length > 0 ? { media } : {}),
       delivery: "prompt",
     });
     this.onEvent({ type: "turn_started" });
 
-    const turnPromise = this.#runTurn(blocks, epoch);
-    this.activeTurnPromise = turnPromise;
-    turnPromise.finally(() => {
-      if (this.activeTurnPromise === turnPromise) {
-        this.activeTurnPromise = null;
-      }
-    });
-
+    this.#launchPromptRpc(blocks, epoch, { isSteer: false });
     return { started: true, sessionId: this.nativeSessionId };
   }
 
-  async steer() {
-    throw new Error("agy ACP does not support mid-turn steer");
+  async steer(text, opts = {}) {
+    if (this.closed || this.exited) {
+      throw new Error("Cannot steer: agy ACP process is not running");
+    }
+    if (!this.nativeSessionId || !this.streaming) {
+      throw new Error("Cannot steer: no active agy turn in progress");
+    }
+    if (this.pendingPrompts.size > 0) {
+      throw new Error(
+        "Cannot steer while waiting on a pending permission or question prompt; answer it first"
+      );
+    }
+
+    const messageText = String(text ?? "");
+    const blocks = buildPromptBlocks(messageText, opts.images);
+    const media = extractMediaFromPromptImages(opts.images, this.#mediaCtx());
+    const epoch = this.turnEpoch;
+
+    this.#flushAssistant(null);
+    this.onEvent({
+      type: "user_message",
+      messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
+      text: messageText,
+      ...(media.length > 0 ? { media } : {}),
+      delivery: "steer",
+    });
+
+    this.#launchPromptRpc(blocks, epoch, { isSteer: true });
+    return { steered: true, sessionId: this.nativeSessionId };
   }
 
   async followUp() {
@@ -778,17 +535,101 @@ export class AgyAcpAdapter {
     return { cleared: true, steering: 0, followUp: 0 };
   }
 
+  #resolveModelTarget(rawModelId, explicitEffort = null) {
+    const cleaned = stripProviderPrefix(String(rawModelId ?? ""));
+    if (!cleaned) return null;
+    const lower = cleaned.toLowerCase();
+
+    const exactRaw = this.modelFamilyByRawId.get(lower);
+    const baseHit = this.modelFamilyByBaseKey.get(lower);
+
+    if (this.hasNativeThoughtLevel) {
+      if (baseHit) {
+        const desiredEffort = explicitEffort ?? null;
+        return {
+          wireModelId: baseHit.id,
+          desiredEffort,
+          fallbackBaseId: baseHit.id,
+        };
+      }
+      if (exactRaw) {
+        const desiredEffort = explicitEffort ?? exactRaw.level ?? null;
+        return {
+          wireModelId: exactRaw.family.id,
+          desiredEffort,
+          fallbackBaseId: exactRaw.family.id,
+        };
+      }
+      const parsed = parseAgyModelEffort({ id: cleaned, name: cleaned });
+      if (parsed && this.modelFamilyByBaseKey.has(parsed.baseKey)) {
+        const fam = this.modelFamilyByBaseKey.get(parsed.baseKey);
+        return {
+          wireModelId: fam.id,
+          desiredEffort: explicitEffort ?? parsed.level,
+          fallbackBaseId: fam.id,
+        };
+      }
+      return {
+        wireModelId: cleaned,
+        desiredEffort: explicitEffort,
+        fallbackBaseId: cleaned,
+      };
+    }
+
+    // Synthetic effort families (no native thought_level configOption):
+    if (baseHit) {
+      if (baseHit.siblings.size > 0) {
+        const targetEffort = chooseDefaultEffort(baseHit.levels, explicitEffort ?? this.thinkingLevel);
+        const wireId = (targetEffort && baseHit.siblings.get(targetEffort)) || baseHit.id;
+        return { wireModelId: wireId, desiredEffort: null, fallbackBaseId: baseHit.id };
+      }
+      return { wireModelId: baseHit.id, desiredEffort: null, fallbackBaseId: baseHit.id };
+    }
+
+    if (exactRaw) {
+      if (explicitEffort && exactRaw.family.siblings.has(explicitEffort.toLowerCase())) {
+        return {
+          wireModelId: exactRaw.family.siblings.get(explicitEffort.toLowerCase()),
+          desiredEffort: null,
+          fallbackBaseId: exactRaw.family.id,
+        };
+      }
+      return { wireModelId: exactRaw.rawId, desiredEffort: null, fallbackBaseId: exactRaw.family.id };
+    }
+
+    return { wireModelId: cleaned, desiredEffort: explicitEffort, fallbackBaseId: cleaned };
+  }
+
   async setModel(provider, modelId) {
     const raw = modelId ?? provider;
-    const target = stripProviderPrefix(String(raw ?? ""));
-    if (!target) throw new Error("modelId is required");
+    const resolved = this.#resolveModelTarget(raw);
+    if (!resolved) throw new Error("modelId is required");
+
+    const prevModelId = this.currentModel?.id ?? null;
     const result = await this.#sendRequest(
       "session/set_config_option",
-      { sessionId: this.nativeSessionId, configId: "model", value: target },
+      { sessionId: this.nativeSessionId, configId: "model", value: resolved.wireModelId },
       SESSION_OP_TIMEOUT_MS
     );
-    const prevModelId = this.currentModel?.id ?? null;
-    this.#applySessionMeta(result, { fallbackModelId: target });
+    this.#applySessionMeta(result, { fallbackModelId: resolved.wireModelId });
+
+    if (
+      resolved.desiredEffort &&
+      this.hasNativeThoughtLevel &&
+      resolved.desiredEffort.toLowerCase() !== String(this.thinkingLevel || "").toLowerCase()
+    ) {
+      const effortRes = await this.#sendRequest(
+        "session/set_config_option",
+        {
+          sessionId: this.nativeSessionId,
+          configId: "thought_level",
+          value: resolved.desiredEffort,
+        },
+        SESSION_OP_TIMEOUT_MS
+      );
+      this.#applySessionMeta(effortRes, { fallbackThinkingLevel: resolved.desiredEffort });
+    }
+
     if (this.currentModel?.id !== prevModelId) {
       this.contextWindow = Number.isFinite(this.currentModel?.contextWindow)
         ? this.currentModel.contextWindow
@@ -823,14 +664,27 @@ export class AgyAcpAdapter {
     const rawTarget = String(level ?? "").trim();
     if (!rawTarget) throw new Error("thinking level is required");
     if (!this.hasNativeThoughtLevel) {
-      const siblingId = this.syntheticEffortMap.get(rawTarget.toLowerCase());
+      const normalized = rawTarget.toLowerCase();
+      const siblingId = this.syntheticEffortMap.get(normalized);
       if (!siblingId) {
         throw new Error(
           `Thinking level "${rawTarget}" is not available for model ${this.currentModel?.id || "unknown"}`
         );
       }
-      if (siblingId !== this.currentModel?.id) {
-        await this.setModel("agy", siblingId);
+      if (siblingId !== this.activeWireModelId) {
+        const result = await this.#sendRequest(
+          "session/set_config_option",
+          { sessionId: this.nativeSessionId, configId: "model", value: siblingId },
+          SESSION_OP_TIMEOUT_MS
+        );
+        this.#applySessionMeta(result, { fallbackModelId: siblingId });
+        this.onEvent({
+          type: "state_update",
+          model: this.currentModel,
+          thinkingLevel: this.thinkingLevel,
+          availableModels: this.availableModels,
+          availableThinkingLevels: this.availableThinkingLevels,
+        });
       }
       return { level: this.thinkingLevel, model: this.currentModel };
     }
@@ -906,7 +760,7 @@ export class AgyAcpAdapter {
     }
 
     if (pending.kind === "permission") {
-      const response = this.#buildPermissionResponse(pending.options, payload);
+      const response = buildPermissionResponse(pending.options, payload);
       this.pendingPrompts.delete(requestId);
       this.#sendResponse(pending.rpcId, response);
       this.onEvent({ type: "request_resolved", requestId });
@@ -914,37 +768,7 @@ export class AgyAcpAdapter {
     }
 
     if (pending.kind === "elicitation") {
-      if (
-        payload.action !== undefined &&
-        payload.action !== "accept" &&
-        payload.action !== "decline" &&
-        payload.action !== "cancel"
-      ) {
-        throw new Error(`Invalid elicitation action: ${String(payload.action)}`);
-      }
-      let response;
-      if (payload.cancelled === true || payload.action === "cancel") {
-        response = { action: "cancel" };
-      } else if (payload.action === "decline" || payload.confirmed === false) {
-        response = { action: "decline" };
-      } else {
-        let content;
-        if (payload.content !== undefined) {
-          if (
-            !payload.content ||
-            typeof payload.content !== "object" ||
-            Array.isArray(payload.content)
-          ) {
-            throw new Error("Elicitation content must be a plain object");
-          }
-          content = payload.content;
-        } else if (payload.value !== undefined) {
-          content = { value: payload.value };
-        } else {
-          content = {};
-        }
-        response = { action: "accept", content };
-      }
+      const response = buildElicitationResponse(payload);
       this.pendingPrompts.delete(requestId);
       this.#sendResponse(pending.rpcId, response);
       this.onEvent({ type: "request_resolved", requestId });
@@ -960,11 +784,10 @@ export class AgyAcpAdapter {
       this.turnAborted = true;
       this.#sendNotify("session/cancel", { sessionId: this.nativeSessionId });
     }
-    const active = this.activeTurnPromise;
-    if (active) {
+    if (this.activeTurnPromises.size > 0) {
       let timer = null;
       await Promise.race([
-        active.catch(() => {}),
+        Promise.allSettled(Array.from(this.activeTurnPromises)),
         new Promise((resolve) => {
           timer = setTimeout(resolve, timeoutMs);
           if (typeof timer.unref === "function") timer.unref();
@@ -1054,36 +877,20 @@ export class AgyAcpAdapter {
       this.detachStdout = null;
     }
 
-    if (!child || this.exited) return;
-
-    try {
-      child.stdin.end();
-    } catch {
-      // Ignore already-closed stdin.
-    }
-
-    const exitedGracefully = await waitForExit(this.exitPromise, this.exited, 1500);
-    if (!exitedGracefully && !this.exited) {
-      if (process.platform === "win32") {
-        // On Windows, SIGTERM kills only the direct PID and skips child trees.
-        forceKillTree(child);
-        await waitForExit(this.exitPromise, this.exited, 1000);
-      } else {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // Ignore kill race.
-        }
-        const exitedAfterTerm = await waitForExit(this.exitPromise, this.exited, 750);
-        if (!exitedAfterTerm && !this.exited) {
-          forceKillTree(child);
-          await waitForExit(this.exitPromise, this.exited, 1000);
-        }
-      }
-    }
+    await terminateChildProcess(child, this.exitPromise, () => this.exited);
   }
 
-  async #runTurn(blocks, epoch) {
+  #launchPromptRpc(blocks, epoch, { isSteer = false } = {}) {
+    this.inFlightPrompts += 1;
+    const p = this.#runPromptRpc(blocks, epoch, { isSteer });
+    this.activeTurnPromises.add(p);
+    p.finally(() => {
+      this.activeTurnPromises.delete(p);
+    });
+    return p;
+  }
+
+  async #runPromptRpc(blocks, epoch, { isSteer = false } = {}) {
     try {
       const result = await this.#sendRequest(
         "session/prompt",
@@ -1092,37 +899,71 @@ export class AgyAcpAdapter {
       );
       if (this.closed || this.closing || epoch !== this.turnEpoch) return;
 
+      this.inFlightPrompts = Math.max(0, this.inFlightPrompts - 1);
+
       const mapped = mapStopReason(result?.stopReason);
-      this.#flushAssistant(result?.stopReason ?? null);
+      this.turnLastStopReason = result?.stopReason ?? this.turnLastStopReason;
+      if (mapped.error) this.turnLastError = mapped.error;
 
       const turnUsage = normalizePromptUsage(result?.usage);
       if (turnUsage) {
         this.#commitUsage(turnUsage);
       }
 
+      if (this.inFlightPrompts > 0) {
+        // Earlier overlapping prompt finished while steered prompt is still running.
+        if (turnUsage) {
+          this.onEvent({ type: "usage_update", usage: this.#buildUsageSnapshot() });
+        }
+        return;
+      }
+
+      this.#flushAssistant(this.turnLastStopReason);
       const turnDurationMs =
         this.turnStartMs !== null ? Math.round(performance.now() - this.turnStartMs) : null;
       this.turnStartMs = null;
       this.streaming = false;
 
+      const finalError = this.turnLastError;
+      const finalAborted = mapped.aborted || this.turnAborted;
+      this.turnLastStopReason = null;
+      this.turnLastError = null;
+
       const usage = this.#buildUsageSnapshot(turnDurationMs);
       this.onEvent({ type: "usage_update", usage });
-      if (mapped.error) {
-        this.onEvent({ type: "error", source: "agy-acp", message: mapped.error });
+      if (finalError) {
+        this.onEvent({ type: "error", source: "agy-acp", message: finalError });
       }
       this.onEvent({
         type: "turn_completed",
-        aborted: mapped.aborted || this.turnAborted,
-        error: mapped.error || undefined,
+        aborted: finalAborted,
+        error: finalError || undefined,
         usage: turnDurationMs !== null ? { ...usage, turnDurationMs } : usage,
       });
     } catch (err) {
       if (this.closed || this.closing || epoch !== this.turnEpoch) return;
+
+      this.inFlightPrompts = Math.max(0, this.inFlightPrompts - 1);
+
+      // Defensive -32603 handling for steered prompts (e.g., race with a pending permission/question).
+      if (isSteer && this.inFlightPrompts > 0) {
+        const msg =
+          err && err.code === -32603
+            ? "Steer could not be injected while the agent is waiting on an interaction."
+            : `Steer failed: ${formatError(err)}`;
+        this.onEvent({ type: "error", source: "agy-acp", fatal: false, message: msg });
+        return;
+      }
+
       this.#flushAssistant(this.turnAborted && !this.exited ? "cancelled" : "error");
       const turnDurationMs =
         this.turnStartMs !== null ? Math.round(performance.now() - this.turnStartMs) : null;
       this.turnStartMs = null;
       this.streaming = false;
+      this.inFlightPrompts = 0;
+      this.turnLastStopReason = null;
+      this.turnLastError = null;
+
       const aborted = this.turnAborted && !this.exited;
       const message = aborted ? undefined : formatError(err);
       if (message) {
@@ -1156,7 +997,10 @@ export class AgyAcpAdapter {
   }
 
   async #openExistingSession(sessionId, cwd) {
-    this.replayCollector = createReplayCollector(this.#mediaCtx());
+    this.replayCollector = createReplayCollector(this.#mediaCtx(), {
+      extractToolName,
+      suppressApprovedEcho: true,
+    });
     try {
       const result = await this.#sendRequest(
         "session/load",
@@ -1236,19 +1080,32 @@ export class AgyAcpAdapter {
   }
 
   async #applyInitialOptions(options) {
-    const model = stripProviderPrefix(options.model || "");
-    if (model) {
-      const res = await this.#sendRequest(
-        "session/set_config_option",
-        { sessionId: this.nativeSessionId, configId: "model", value: model },
-        SESSION_OP_TIMEOUT_MS
-      );
-      this.#applySessionMeta(res, { fallbackModelId: model });
+    const explicitEffort = stringField(options.effort ?? options.thinkingLevel ?? options.thinking);
+    const rawModel = stripProviderPrefix(options.model || "");
+    if (rawModel) {
+      const resolved = this.#resolveModelTarget(rawModel, explicitEffort);
+      if (resolved) {
+        const res = await this.#sendRequest(
+          "session/set_config_option",
+          { sessionId: this.nativeSessionId, configId: "model", value: resolved.wireModelId },
+          SESSION_OP_TIMEOUT_MS
+        );
+        this.#applySessionMeta(res, { fallbackModelId: resolved.wireModelId });
+        if (
+          resolved.desiredEffort &&
+          this.hasNativeThoughtLevel &&
+          resolved.desiredEffort.toLowerCase() !== String(this.thinkingLevel || "").toLowerCase()
+        ) {
+          await this.setThinkingLevel(resolved.desiredEffort);
+        }
+      }
     }
 
-    const effort = stringField(options.effort ?? options.thinkingLevel ?? options.thinking);
-    if (effort) {
-      await this.setThinkingLevel(effort);
+    if (
+      explicitEffort &&
+      explicitEffort.toLowerCase() !== String(this.thinkingLevel || "").toLowerCase()
+    ) {
+      await this.setThinkingLevel(explicitEffort);
     }
 
     const mode =
@@ -1283,29 +1140,29 @@ export class AgyAcpAdapter {
     if (metaTitle && !(this.options.isSubagent && String(this.options.name || "").trim())) {
       this.sessionName = metaTitle;
     }
+
     const modelsBlock = recordField(rec.models);
-    if (Array.isArray(modelsBlock.availableModels) && modelsBlock.availableModels.length > 0) {
-      this.rawAvailableModels = modelsBlock.availableModels
-        .filter((m) => m && typeof m.modelId === "string" && m.modelId.length > 0)
-        .map((m) => ({
-          id: m.modelId,
-          name: m.name || m.modelId,
-        }));
-    }
+    const modelsFromBlock =
+      Array.isArray(modelsBlock.availableModels) && modelsBlock.availableModels.length > 0
+        ? modelsBlock.availableModels
+            .filter((m) => m && typeof m.modelId === "string" && m.modelId.length > 0)
+            .map((m) => ({ id: m.modelId, name: m.name || m.modelId }))
+        : [];
 
     const configOptions = Array.isArray(rec.configOptions) ? rec.configOptions : null;
     let sawModelOption = false;
     let sawThoughtLevel = false;
+    let modelsFromConfig = [];
     if (configOptions) {
       for (const opt of configOptions) {
         const o = recordField(opt);
         if (o.id === "model") {
-          if (typeof o.currentValue === "string") {
+          if (typeof o.currentValue === "string" && o.currentValue.length > 0) {
             this.baseModelId = o.currentValue;
             sawModelOption = true;
           }
-          if (this.rawAvailableModels.length === 0 && Array.isArray(o.options)) {
-            this.rawAvailableModels = o.options
+          if (Array.isArray(o.options)) {
+            modelsFromConfig = o.options
               .filter((item) => item && typeof item.value === "string" && item.value.length > 0)
               .map((item) => ({ id: item.value, name: item.name || item.value }));
           }
@@ -1329,6 +1186,22 @@ export class AgyAcpAdapter {
       }
     }
 
+    // Prefer clean configOptions models when native thought_level is present, otherwise merge both.
+    if (modelsFromBlock.length > 0 || modelsFromConfig.length > 0) {
+      const mergedRaw = [];
+      const seenRawIds = new Set();
+      const sourceOrder = this.hasNativeThoughtLevel
+        ? [...modelsFromConfig, ...modelsFromBlock]
+        : [...modelsFromBlock, ...modelsFromConfig];
+      for (const m of sourceOrder) {
+        const key = m.id.toLowerCase();
+        if (seenRawIds.has(key)) continue;
+        seenRawIds.add(key);
+        mergedRaw.push(m);
+      }
+      this.rawAvailableModels = mergedRaw;
+    }
+
     const explicitModelId = stringField(modelsBlock.currentModelId);
     if (!sawModelOption && !explicitModelId && stringField(fallbacks.fallbackModelId)) {
       this.baseModelId = fallbacks.fallbackModelId;
@@ -1342,21 +1215,51 @@ export class AgyAcpAdapter {
       this.currentMode = modesBlock.currentModeId;
     }
 
-    const currentModelId =
-      this.#resolveCurrentModelId(explicitModelId) ??
+    const grouped = groupAgyModelFamilies(this.rawAvailableModels, {
+      hasNativeThoughtLevel: this.hasNativeThoughtLevel,
+    });
+    this.modelFamilies = grouped.families;
+    this.modelFamilyByBaseKey = grouped.byBaseKey;
+    this.modelFamilyByRawId = grouped.byRawId;
+
+    const activeWireId =
+      this.#resolveActiveWireModelId(explicitModelId) ??
       stringField(fallbacks.fallbackModelId) ??
+      this.activeWireModelId ??
       this.currentModel?.id ??
       null;
+    this.activeWireModelId = activeWireId;
+
+    // Resolve active family and effort cleanly without baking effort into model id/name.
+    let activeFamily = null;
+    let activeEffortFromWire = null;
+    if (activeWireId) {
+      const wireLower = activeWireId.toLowerCase();
+      const rawHit = this.modelFamilyByRawId.get(wireLower);
+      const baseHit = this.modelFamilyByBaseKey.get(wireLower);
+      if (rawHit) {
+        activeFamily = rawHit.family;
+        activeEffortFromWire = rawHit.level;
+      } else if (baseHit) {
+        activeFamily = baseHit;
+      } else {
+        const parsed = parseAgyModelEffort({ id: activeWireId, name: activeWireId });
+        if (parsed && this.modelFamilyByBaseKey.has(parsed.baseKey)) {
+          activeFamily = this.modelFamilyByBaseKey.get(parsed.baseKey);
+          activeEffortFromWire = parsed.level;
+        }
+      }
+    }
 
     if (!this.hasNativeThoughtLevel) {
-      const { siblings, levels, currentLevel } = findEffortSiblings(
-        currentModelId,
-        this.rawAvailableModels
-      );
-      if (levels.length >= 2) {
-        this.syntheticEffortMap = siblings;
-        this.availableThinkingLevels = levels;
-        this.thinkingLevel = currentLevel;
+      if (activeFamily && activeFamily.levels.length >= 2) {
+        this.syntheticEffortMap = new Map(activeFamily.siblings);
+        this.availableThinkingLevels = [...activeFamily.levels];
+        this.thinkingLevel = activeEffortFromWire ?? chooseDefaultEffort(activeFamily.levels, this.thinkingLevel);
+      } else if (activeFamily && activeFamily.levels.length === 1) {
+        this.syntheticEffortMap = new Map(activeFamily.siblings);
+        this.availableThinkingLevels = [...activeFamily.levels];
+        this.thinkingLevel = activeEffortFromWire ?? activeFamily.levels[0];
       } else {
         this.syntheticEffortMap.clear();
         this.availableThinkingLevels = [];
@@ -1364,27 +1267,43 @@ export class AgyAcpAdapter {
       }
     }
 
-    this.availableModels = this.rawAvailableModels.map((m) => ({
-      id: m.id,
-      name: m.name,
+    this.availableModels = this.modelFamilies.map((fam) => ({
+      id: fam.id,
+      name: fam.name,
       provider: "agy",
-      ref: `agy/${m.id}`,
-      reasoning:
-        this.hasNativeThoughtLevel ||
-        findEffortSiblings(m.id, this.rawAvailableModels).levels.length >= 2,
+      ref: `agy/${fam.id}`,
+      reasoning: this.hasNativeThoughtLevel || fam.levels.length >= 1,
+      ...(fam.levels.length > 0 ? { supportedEfforts: [...fam.levels] } : {}),
       contextWindow: this.contextWindow,
       maxTokens: null,
       input: ["text", "image"],
       cost: null,
     }));
 
-    if (currentModelId) {
-      const matched = this.availableModels.find((m) => m.id === currentModelId);
-      this.currentModel = matched ?? {
-        id: currentModelId,
-        name: currentModelId,
+    if (activeFamily) {
+      this.currentModel =
+        this.availableModels.find((m) => m.id === activeFamily.id) ?? {
+          id: activeFamily.id,
+          name: activeFamily.name,
+          provider: "agy",
+          ref: `agy/${activeFamily.id}`,
+          reasoning: this.availableThinkingLevels.length > 0,
+          contextWindow: this.contextWindow,
+          maxTokens: null,
+          input: ["text", "image"],
+          cost: null,
+        };
+    } else if (activeWireId) {
+      const parsedFallback = parseAgyModelEffort({ id: activeWireId, name: activeWireId });
+      const cleanId =
+        this.hasNativeThoughtLevel && parsedFallback ? parsedFallback.baseId : activeWireId;
+      const cleanName =
+        this.hasNativeThoughtLevel && parsedFallback ? parsedFallback.baseName : cleanId;
+      this.currentModel = {
+        id: cleanId,
+        name: cleanName,
         provider: "agy",
-        ref: `agy/${currentModelId}`,
+        ref: `agy/${cleanId}`,
         reasoning: this.availableThinkingLevels.length > 0,
         contextWindow: this.contextWindow,
         maxTokens: null,
@@ -1394,13 +1313,12 @@ export class AgyAcpAdapter {
     }
   }
 
-  #resolveCurrentModelId(explicitCurrentId) {
-    if (this.hasNativeThoughtLevel && this.baseModelId && this.thinkingLevel) {
-      const combined = `${this.baseModelId}-${this.thinkingLevel}`;
-      if (this.rawAvailableModels.some((m) => m.id === combined)) return combined;
-    }
-    if (this.baseModelId && this.rawAvailableModels.some((m) => m.id === this.baseModelId)) {
-      return this.baseModelId;
+  #resolveActiveWireModelId(explicitCurrentId) {
+    if (this.baseModelId) {
+      const baseLower = this.baseModelId.toLowerCase();
+      if (this.modelFamilyByRawId.has(baseLower) || this.modelFamilyByBaseKey.has(baseLower)) {
+        return this.baseModelId;
+      }
     }
     if (explicitCurrentId) return explicitCurrentId;
     return this.baseModelId;
@@ -1461,6 +1379,9 @@ export class AgyAcpAdapter {
     this.turnStartMs = null;
     this.turnAborted = false;
     this.streaming = false;
+    this.inFlightPrompts = 0;
+    this.turnLastStopReason = null;
+    this.turnLastError = null;
     this.contextTokens = null;
     this.sessionName = null;
     this.commands = [];
@@ -1475,7 +1396,7 @@ export class AgyAcpAdapter {
       (stepId && this.currentStepId && stepId !== this.currentStepId)
     ) {
       this.#flushAssistant(null);
-      const messageId = `asst-${++this.messageSeq}`;
+      const messageId = `asst-${this.msgIdPrefix}-${++this.messageSeq}`;
       this.currentAssistant = {
         messageId,
         blocks: [],
@@ -1618,44 +1539,6 @@ export class AgyAcpAdapter {
     }
 
     this.#sendError(rpcId, -32601, `Client capability not enabled: ${method}`);
-  }
-
-  #buildPermissionResponse(options, payload) {
-    if (payload.cancelled === true || payload.action === "cancel") {
-      return { outcome: { outcome: "cancelled" } };
-    }
-    if (typeof payload.optionId === "string" && payload.optionId.length > 0) {
-      if (!options.some((o) => o.optionId === payload.optionId)) {
-        throw new Error(`Invalid permission optionId: ${payload.optionId}`);
-      }
-      return { outcome: { outcome: "selected", optionId: payload.optionId } };
-    }
-    if (typeof payload.value === "string" && payload.value.length > 0) {
-      const match = options.find(
-        (o) => o.optionId === payload.value || o.name === payload.value
-      );
-      if (match && match.optionId) {
-        return { outcome: { outcome: "selected", optionId: match.optionId } };
-      }
-      throw new Error(`Invalid permission option: ${payload.value}`);
-    }
-    const decision =
-      typeof payload.confirmed === "boolean"
-        ? payload.confirmed
-        : typeof payload.allow === "boolean"
-          ? payload.allow
-          : null;
-    if (decision !== null) {
-      const prefix = decision ? "allow" : "reject";
-      const match = options.find(
-        (o) => typeof o.kind === "string" && o.kind.startsWith(prefix)
-      );
-      if (match && match.optionId) {
-        return { outcome: { outcome: "selected", optionId: match.optionId } };
-      }
-      return { outcome: { outcome: "cancelled" } };
-    }
-    return { outcome: { outcome: "cancelled" } };
   }
 
   #cancelPendingPrompts() {

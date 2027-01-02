@@ -547,7 +547,12 @@ export class PickerController {
       let ref = rawRef;
       if (harness && rawRef) {
         if (rawRef.startsWith(`${harness}:`)) ref = rawRef;
-        else if (String(harness).toLowerCase() === "agy" && rawRef.startsWith(`${harness}/`)) {
+        else if (
+          (String(harness).toLowerCase() === "agy" ||
+            String(harness).toLowerCase() === "codex" ||
+            String(harness).toLowerCase() === "claude") &&
+          rawRef.startsWith(`${harness}/`)
+        ) {
           ref = `${harness}:${rawRef.slice(harness.length + 1)}`;
         } else {
           ref = `${harness}:${rawRef}`;
