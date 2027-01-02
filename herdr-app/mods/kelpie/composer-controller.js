@@ -8,12 +8,12 @@ import {
   parseCommandArgv,
   stripInsertedNewline,
 } from "./composer-text.js";
+import { DRAFT_ACTIVE_TYPING_GUARD_MS, reconcileIncomingDraft } from "./draft-sync.js";
 import { normSlashes } from "./format.js";
 import { detectPlatform, MOD_ID } from "./protocol.js";
 
 const CTRL_C_EXIT_WINDOW_MS = 2000;
 const DRAFT_SYNC_INTERVAL_MS = 1600;
-const DRAFT_ACTIVE_TYPING_GUARD_MS = 2000;
 let cachedEditorEnv = null;
 
 export class ComposerController {
@@ -32,6 +32,23 @@ export class ComposerController {
         // Ignore already-completed timer.
       }
       v.draftSyncTimer = null;
+    }
+  }
+
+  invalidatePendingDraftSync() {
+    this.cancelDraftSyncTimer();
+    this.view.draftSyncGen = (this.view.draftSyncGen || 0) + 1;
+  }
+
+  setProgrammaticValue(text, cursor = null) {
+    const v = this.view;
+    v.applyingRemoteDraft = true;
+    v.lastProgrammaticDraftText = text;
+    v.lastProgrammaticDraftAt = Date.now();
+    try {
+      this.setValue(text, cursor === null ? text.length : cursor, true);
+    } finally {
+      v.applyingRemoteDraft = false;
     }
   }
 
@@ -59,70 +76,101 @@ export class ComposerController {
     });
   }
 
-  flushDraftSync(cx) {
+  flushDraftSync(cx, { force = false } = {}) {
     const v = this.view;
     if (v.closed || v.exiting || v.applyingRemoteDraft || !v.sessionId || !v.client?.connected) return;
     const text = v.input?.value?.() ?? "";
-    if (text === v.lastSyncedDraftText) return;
+    if (!force && text === v.lastSyncedDraftText) return;
     const sid = v.sessionId;
     const updatedAt = Date.now();
+    const baseRev = Number.isInteger(v.draftRev) && v.draftRev >= 0 ? v.draftRev : 0;
+    const pushGen = (v.draftSyncGen || 0) + 1;
+    v.draftSyncGen = pushGen;
     v.lastSyncedDraftText = text;
     v.lastDraftPushAt = updatedAt;
     cx?.spawn?.(async (taskCx) => {
       try {
-        await v.client.request(
+        const res = await v.client.request(
           "set_draft",
-          { sessionId: sid, text, clientId: v.clientId, updatedAt },
+          {
+            sessionId: sid,
+            text,
+            clientId: v.clientId,
+            updatedAt,
+            baseRev,
+            ...(force ? { force: true } : {}),
+          },
           { cx: taskCx, timeoutMs: 4000 }
         );
+        if (v.closed || v.exiting || v.sessionId !== sid) return;
+        const resRev = Number.isInteger(res?.draftRev)
+          ? res.draftRev
+          : Number.isInteger(res?.draftState?.rev)
+            ? res.draftState.rev
+            : Number.isInteger(res?.draft?.rev)
+              ? res.draft.rev
+              : 0;
+        if (resRev > (v.draftRev || 0)) {
+          v.draftRev = resRev;
+        }
+        if (pushGen !== v.draftSyncGen) return;
+        if (res?.ignored && res?.draftState) {
+          if (v.lastSyncedDraftText === text) {
+            v.lastSyncedDraftText = res.draftState.text || "";
+          }
+          if (res.draftState.sourceClientId === v.clientId) {
+            // Our own earlier submit/clear bumped rev; re-push any brand-new text cleanly.
+            const cur = v.input?.value?.() ?? "";
+            if (cur.length > 0 && cur !== (res.draftState.text || "")) {
+              this.flushDraftSync(taskCx);
+            }
+          } else {
+            this.applyRemoteDraft(res.draftState, taskCx, { fromSnapshot: false });
+          }
+        }
       } catch {
         // Reset lastSyncedDraftText so the next edit or reconnect retries cleanly.
-        if (v.lastSyncedDraftText === text) {
+        if (pushGen === v.draftSyncGen && v.lastSyncedDraftText === text) {
           v.lastSyncedDraftText = "";
         }
       }
     });
   }
 
-  applyRemoteDraft(draft, cx, { fromSnapshot = false } = {}) {
+  applyRemoteDraft(draft, cx, { fromSnapshot = false, isReconnect = false } = {}) {
     const v = this.view;
     if (v.closed || v.exiting || v.externalEditorActive) return;
-    const remoteText = typeof draft?.text === "string" ? draft.text : "";
-    const remoteSource = typeof draft?.sourceClientId === "string" ? draft.sourceClientId : null;
-    const remoteUpdatedAt = Number.isFinite(draft?.updatedAt) ? draft.updatedAt : 0;
-
-    if (remoteSource && remoteSource === v.clientId) return;
-
     const localText = v.input?.value?.() ?? "";
-    if (localText === remoteText) {
-      v.lastSyncedDraftText = remoteText;
+    const decision = reconcileIncomingDraft({
+      localText,
+      lastSyncedText: v.lastSyncedDraftText || "",
+      knownRev: v.draftRev || 0,
+      lastLocalEditAt: v.lastLocalEditAt || 0,
+      localClientId: v.clientId,
+      now: Date.now(),
+      remote: draft,
+      fromSnapshot,
+      isReconnect,
+      activeTypingGuardMs: DRAFT_ACTIVE_TYPING_GUARD_MS,
+    });
+
+    v.draftRev = decision.nextRev;
+    if (decision.clearEditTime) {
+      v.lastLocalEditAt = 0;
+    }
+
+    if (decision.action === "apply") {
+      this.invalidatePendingDraftSync();
+      this.setProgrammaticValue(decision.text, decision.text.length);
+      v.lastSyncedDraftText = decision.nextSyncedText;
+      cx?.notify?.();
       return;
     }
 
-    const now = Date.now();
-    if (fromSnapshot) {
-      if (!remoteText) return;
-      const localHasUnsynced = localText.length > 0 && localText !== v.lastSyncedDraftText;
-      if (localHasUnsynced && v.lastLocalEditAt > 0 && remoteUpdatedAt <= v.lastLocalEditAt) {
-        return;
-      }
-    } else {
-      const recentlyEdited = v.lastLocalEditAt > 0 && now - v.lastLocalEditAt < DRAFT_ACTIVE_TYPING_GUARD_MS;
-      const isCleanRemoteClear = remoteText.length === 0 && localText === v.lastSyncedDraftText;
-      if (recentlyEdited && !isCleanRemoteClear) {
-        return;
-      }
+    v.lastSyncedDraftText = decision.nextSyncedText;
+    if (decision.action === "push") {
+      this.flushDraftSync(cx, { force: decision.forcePush });
     }
-
-    this.cancelDraftSyncTimer();
-    v.applyingRemoteDraft = true;
-    try {
-      this.setValue(remoteText, remoteText.length, true);
-      v.lastSyncedDraftText = remoteText;
-    } finally {
-      v.applyingRemoteDraft = false;
-    }
-    cx?.notify?.();
   }
 
   resetStickyCol() {

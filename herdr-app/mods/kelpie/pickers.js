@@ -1,4 +1,6 @@
 export const BUILTIN_COMMANDS = [
+  { name: "usage", description: "Show remaining quota & session usage", source: "builtin", immediate: true },
+  { name: "status", description: "Show remaining quota & session usage (alias for /usage)", source: "builtin", immediate: true },
   { name: "search", description: "Search messages in this conversation (exact match)", source: "builtin", immediate: true },
   { name: "tree", description: "Browse and jump to any branch in the session tree", source: "builtin", immediate: true },
   { name: "models", description: "Switch active session model", source: "builtin", immediate: true },

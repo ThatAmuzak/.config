@@ -12,6 +12,7 @@ import { emitFileEvent } from "./file-events.mjs";
 import { expandAttachmentsForPrompt } from "./clipboard.mjs";
 import { isNativeConversationHarness, isSelfProviderHarness } from "./harness-meta.mjs";
 import { makeEvent } from "./protocol.mjs";
+import { buildSessionUsageSummary } from "./quota.mjs";
 import { ensureHerdrSpace } from "./spaces.mjs";
 import { SessionTimeline } from "./timeline.mjs";
 
@@ -567,16 +568,9 @@ export class SessionRegistry {
       const prevSpace = timeline.meta.space;
       const prevSpaceName = timeline.meta.spaceName;
 
+      const prevDraftRev = Number.isInteger(timeline.meta.draftRev) ? timeline.meta.draftRev : 0;
       if (rawEvent.type === "session_reset") {
-        const hadDraft = Boolean(timeline.meta.draft?.text);
         entry.autoTitled = false;
-        if (hadDraft) {
-          setImmediate(() => {
-            if (!entry.closing) {
-              this.#broadcastDraftUpdate(entry, { text: "", updatedAt: Date.now(), sourceClientId: null });
-            }
-          });
-        }
       }
 
       const sequenced = timeline.apply(rawEvent);
@@ -592,6 +586,13 @@ export class SessionRegistry {
           }
           client.mobileSync?.pushEvent(id, sequenced, timeline);
         }
+      }
+      if (
+        !entry.closing &&
+        (timeline.meta.draftRev ?? 0) > prevDraftRev &&
+        timeline.meta.draftState?.reason === "reset"
+      ) {
+        this.#broadcastDraftUpdate(entry, timeline.meta.draftState);
       }
 
       if (entry.readyForLobby && !entry.closing) {
@@ -1227,11 +1228,15 @@ export class SessionRegistry {
     }
   }
 
-  #broadcastDraftUpdate(entry, { text, updatedAt, sourceClientId }) {
+  #broadcastDraftUpdate(entry, { text, rev, reason, updatedAt, sourceClientId }) {
+    const resolvedRev = Number.isInteger(rev) ? rev : (entry.timeline?.meta?.draftRev ?? 0);
+    const resolvedReason = typeof reason === "string" && reason ? reason : text ? "edit" : "clear";
     const frame = {
       type: "draft_updated",
       sessionId: entry.id,
       text,
+      rev: resolvedRev,
+      reason: resolvedReason,
       updatedAt,
       sourceClientId: sourceClientId ?? null,
     };
@@ -1266,12 +1271,35 @@ export class SessionRegistry {
       typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) && payload.updatedAt > 0
         ? Math.floor(payload.updatedAt)
         : Date.now();
+    const baseRev =
+      Number.isInteger(payload.baseRev) && payload.baseRev >= 0 ? payload.baseRev : null;
     const force = payload.force === true;
 
     const prev = entry.timeline.meta.draft;
-    // Reject out-of-order packets from the same client while staying resilient to cross-device clock skew.
+    const currentRev = Number.isInteger(entry.timeline.meta.draftRev) ? entry.timeline.meta.draftRev : 0;
+    const prevState = entry.timeline.meta.draftState || {
+      text: prev?.text ?? "",
+      rev: currentRev,
+      reason: prev?.text ? "edit" : "none",
+      updatedAt: prev?.updatedAt ?? 0,
+      sourceClientId: prev?.sourceClientId ?? null,
+    };
+
+    // Optimistic concurrency via monotonic server revision (clock-skew-free).
+    if (!force && baseRev !== null && baseRev < currentRev) {
+      return {
+        sessionId,
+        draft: prev,
+        draftRev: currentRev,
+        draftState: prevState,
+        ignored: true,
+      };
+    }
+
+    // Legacy fallback: reject out-of-order packets from the same client when baseRev is omitted.
     if (
       !force &&
+      baseRev === null &&
       prev &&
       sourceClientId &&
       prev.sourceClientId === sourceClientId &&
@@ -1280,37 +1308,63 @@ export class SessionRegistry {
       return {
         sessionId,
         draft: prev,
+        draftRev: currentRev,
+        draftState: prevState,
         ignored: true,
       };
     }
 
     if (text.length === 0) {
       const changed = prev !== null;
-      entry.timeline.meta.draft = null;
-      if (changed || force) {
-        this.#broadcastDraftUpdate(entry, { text: "", updatedAt, sourceClientId });
+      if (!changed && !force) {
+        return { sessionId, draft: null, draftRev: currentRev, draftState: prevState };
       }
-      return { sessionId, draft: null };
+      const nextRev = currentRev + 1;
+      const nextState = {
+        text: "",
+        rev: nextRev,
+        reason: "clear",
+        updatedAt,
+        sourceClientId,
+      };
+      entry.timeline.meta.draft = null;
+      entry.timeline.meta.draftRev = nextRev;
+      entry.timeline.meta.draftState = nextState;
+      this.#broadcastDraftUpdate(entry, nextState);
+      return { sessionId, draft: null, draftRev: nextRev, draftState: nextState };
     }
 
     if (!force && prev && prev.text === text && prev.sourceClientId === sourceClientId) {
-      return { sessionId, draft: prev };
+      return { sessionId, draft: prev, draftRev: currentRev, draftState: prevState };
     }
 
-    const nextDraft = { text, updatedAt, sourceClientId };
+    const nextRev = currentRev + 1;
+    const nextDraft = { text, rev: nextRev, reason: "edit", updatedAt, sourceClientId };
     entry.timeline.meta.draft = nextDraft;
+    entry.timeline.meta.draftRev = nextRev;
+    entry.timeline.meta.draftState = nextDraft;
     this.#broadcastDraftUpdate(entry, nextDraft);
-    return { sessionId, draft: nextDraft };
+    return { sessionId, draft: nextDraft, draftRev: nextRev, draftState: nextDraft };
   }
 
-  #clearDraftOnSubmit(entry, sourceClientId = null) {
-    if (!entry || entry.closing || !entry.timeline?.meta?.draft) return;
-    entry.timeline.meta.draft = null;
-    this.#broadcastDraftUpdate(entry, {
+  #clearDraftOnSubmit(entry, sourceClientId = null, reason = "submit") {
+    if (!entry || entry.closing || !entry.timeline?.meta) return null;
+    const currentRev = Number.isInteger(entry.timeline.meta.draftRev) ? entry.timeline.meta.draftRev : 0;
+    const nextRev = currentRev + 1;
+    const cleanSource =
+      typeof sourceClientId === "string" && sourceClientId.trim() ? sourceClientId.trim() : null;
+    const nextState = {
       text: "",
+      rev: nextRev,
+      reason,
       updatedAt: Date.now(),
-      sourceClientId: sourceClientId || null,
-    });
+      sourceClientId: cleanSource,
+    };
+    entry.timeline.meta.draft = null;
+    entry.timeline.meta.draftRev = nextRev;
+    entry.timeline.meta.draftState = nextState;
+    this.#broadcastDraftUpdate(entry, nextState);
+    return nextState;
   }
 
   async runAction(sessionId, action, payload = {}) {
@@ -1320,7 +1374,8 @@ export class SessionRegistry {
       action !== "close" &&
       action !== "close_session" &&
       action !== "set_space" &&
-      action !== "set_draft"
+      action !== "set_draft" &&
+      action !== "report_sent"
     ) {
       if (entry.restorePromise) {
         await entry.restorePromise;
@@ -1397,10 +1452,22 @@ export class SessionRegistry {
         const streaming = Boolean(entry.timeline.meta.streaming);
         const caps = entry.timeline.meta.capabilities || {};
         const isUserSubmission = !payload.from && !payload.fromName;
+        const submitSource = payload.clientId ?? payload.sourceClientId ?? null;
+        const recordSenderReport = () => {
+          if (typeof payload.from === "string" && payload.from.trim() && payload.from.trim() !== sessionId) {
+            this.sessions.get(payload.from.trim())?.timeline?.recordOutboundReport({
+              target: sessionId,
+              text: rawText,
+              via: "daemon_message",
+              ts: payload.ts ?? Date.now(),
+            });
+          }
+        };
 
         if (!streaming) {
           const result = await adapter.prompt(formatted, { images: expanded.images });
-          if (isUserSubmission) this.#clearDraftOnSubmit(entry, payload.clientId ?? null);
+          recordSenderReport();
+          if (isUserSubmission) this.#clearDraftOnSubmit(entry, submitSource);
           return { delivered: true, via: "daemon", sessionId, deliverAs, method: "prompt", result };
         }
 
@@ -1409,13 +1476,15 @@ export class SessionRegistry {
             throw new Error(`Session ${sessionId} (${entry.harness}) does not support mid-turn steer`);
           }
           const result = await adapter.steer(formatted, { images: expanded.images });
-          if (isUserSubmission) this.#clearDraftOnSubmit(entry, payload.clientId ?? null);
+          recordSenderReport();
+          if (isUserSubmission) this.#clearDraftOnSubmit(entry, submitSource);
           return { delivered: true, via: "daemon", sessionId, deliverAs, method: "steer", result };
         }
 
         if (caps.supportsFollowUp) {
           const result = await adapter.followUp(formatted, { images: expanded.images });
-          if (isUserSubmission) this.#clearDraftOnSubmit(entry, payload.clientId ?? null);
+          recordSenderReport();
+          if (isUserSubmission) this.#clearDraftOnSubmit(entry, submitSource);
           return { delivered: true, via: "daemon", sessionId, deliverAs, method: "follow_up", result };
         }
 
@@ -1425,12 +1494,28 @@ export class SessionRegistry {
           deliverAs,
           ts: payload.ts ?? Date.now(),
         });
+        recordSenderReport();
         entry.emitDeferredQueueUpdate();
-        if (isUserSubmission) this.#clearDraftOnSubmit(entry, payload.clientId ?? null);
+        if (isUserSubmission) this.#clearDraftOnSubmit(entry, submitSource);
         return { delivered: true, queued: true, via: "daemon", sessionId, deliverAs, method: "queued" };
+      }
+      case "report_sent": {
+        const recorded = entry.timeline.recordOutboundReport({
+          target: payload.target,
+          text: payload.text ?? payload.message ?? "",
+          via: payload.via || "report_sent",
+          blocked: payload.blocked,
+          kind: payload.kind,
+          ts: payload.ts ?? Date.now(),
+        });
+        return {
+          recorded,
+          subagentCompletion: entry.timeline.getSummary().subagentCompletion ?? null,
+        };
       }
       case "abort": {
         const res = await adapter.abort();
+        entry.timeline.recordCompletionEvent({ type: "turn_aborted", ts: Date.now() });
         if (entry.deferredMessages.length > 0) {
           entry.deferredMessages.length = 0;
           entry.emitDeferredQueueUpdate();
@@ -1459,14 +1544,54 @@ export class SessionRegistry {
         return adapter.getState();
       case "get_stats":
         return adapter.getStats();
+      case "get_usage": {
+        const quota =
+          typeof adapter.getUsage === "function"
+            ? await adapter.getUsage(payload)
+            : {
+                harness: entry.harness,
+                checkedAt: new Date().toISOString(),
+                plan: null,
+                account: null,
+                description: null,
+                groups: [],
+                credits: null,
+                unavailable: {
+                  reason: "unsupported",
+                  message: `Provider quota limits are not exposed by the ${entry.harness} harness.`,
+                },
+              };
+        return {
+          ...quota,
+          harness: quota?.harness || entry.harness,
+          session: buildSessionUsageSummary(
+            entry.timeline.meta.usage,
+            entry.timeline.meta.model
+          ),
+        };
+      }
       case "respond_request":
         return adapter.respondToRequest(payload.requestId, payload);
-      case "switch_session":
-        return adapter.switchSession(
+      case "switch_session": {
+        const revBefore = entry.timeline.meta.draftRev ?? 0;
+        const res = await adapter.switchSession(
           payload.sessionPath ?? payload.path ?? payload.conversationId ?? payload.targetSessionId
         );
-      case "new_session":
-        return adapter.newSession();
+        entry.coalescer.flush();
+        if ((entry.timeline.meta.draftRev ?? 0) === revBefore) {
+          this.#clearDraftOnSubmit(entry, payload.clientId ?? payload.sourceClientId ?? null, "reset");
+        }
+        return res;
+      }
+      case "new_session": {
+        const revBefore = entry.timeline.meta.draftRev ?? 0;
+        const res = await adapter.newSession();
+        entry.coalescer.flush();
+        if ((entry.timeline.meta.draftRev ?? 0) === revBefore) {
+          this.#clearDraftOnSubmit(entry, payload.clientId ?? payload.sourceClientId ?? null, "reset");
+        }
+        return res;
+      }
       case "get_tree":
         if (typeof adapter.getTree === "function") {
           return adapter.getTree();

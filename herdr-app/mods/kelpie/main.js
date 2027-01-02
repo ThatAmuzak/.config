@@ -31,6 +31,7 @@ import {
   normalizeApprovalOptions,
   renderApprovalCard,
   renderInlinePicker,
+  renderUsagePanel,
 } from "./overlays.js";
 import { PaneRegistry } from "./pane-registry.js";
 import { PickerController } from "./picker-controller.js";
@@ -57,10 +58,14 @@ export default class KelpieView extends View {
     this.instanceId = `kelpie-${Date.now()}-${nextInstanceSeq++}`;
     this.clientId = this.instanceId;
     this.draftSyncTimer = null;
+    this.draftSyncGen = 0;
+    this.draftRev = 0;
     this.lastSyncedDraftText = "";
     this.lastLocalEditAt = 0;
     this.lastDraftPushAt = 0;
     this.applyingRemoteDraft = false;
+    this.lastProgrammaticDraftText = null;
+    this.lastProgrammaticDraftAt = 0;
     this.timeline = createTimelineState();
     this.rows = [];
     this.rowMap = new Map();
@@ -68,12 +73,15 @@ export default class KelpieView extends View {
     this.rowCache = new WeakMap();
     this.fileExistsVersion = 0;
     this.mediaVersion = 0;
+    this.mathVersion = 0;
     this._cachedLayoutKey = null;
     this._cachedHasPaneHeader = false;
+    this._lastRenderedMathStyle = "";
     this._onRowClick = (key, clickCx) => this.handleRowClick(key, clickCx);
     this._onLinkClick = (url, clickCx) => this.session.handleMarkdownLinkClick(url, clickCx);
     this._onSelectionChange = (sel, selCx) => this.handleSelectionChange(sel, selCx);
     this._onRowSizeChange = (key, size, szCx) => this.handleRowSizeChange(key, size, szCx);
+    this._onCopyCode = (code, codeKey, clickCx) => this.copyCodeBlock(code, codeKey, clickCx);
     this.widthPx = 800;
     this.autoFollow = true;
     this.connState = "connecting";
@@ -112,6 +120,8 @@ export default class KelpieView extends View {
     this.closed = false;
 
     this.picker = null;
+    this.usagePanel = null;
+    this.usageReqSeq = 0;
     this.suppressTrigger = false;
     this.lastPickerConfirmAt = 0;
     this.lastPickerBeforeNewline = null;
@@ -142,6 +152,10 @@ export default class KelpieView extends View {
     this.fileCheckPending = new Set();
     this.fileCheckInFlight = false;
     this.fileCheckQueued = false;
+    this.mathCache = new Map();
+    this.mathPending = new Set();
+    this.mathResolveInFlight = false;
+    this.mathResolveQueued = false;
     this.pendingAttachments = [];
     this.lastAutoCopiedText = "";
     this.lastPasteHandledAt = 0;
@@ -345,7 +359,17 @@ export default class KelpieView extends View {
       }
       this.allowNextNewline = false;
       this.composer.syncSnapshot();
-      if (!this.applyingRemoteDraft) {
+      const isProgrammaticEcho =
+        this.applyingRemoteDraft ||
+        (this.lastProgrammaticDraftText !== null &&
+          val === this.lastProgrammaticDraftText &&
+          Date.now() - this.lastProgrammaticDraftAt < 250);
+      if (isProgrammaticEcho) {
+        if (!this.applyingRemoteDraft && val === this.lastProgrammaticDraftText) {
+          this.lastProgrammaticDraftText = null;
+        }
+      } else if (val !== prevVal) {
+        this.lastProgrammaticDraftText = null;
         this.lastLocalEditAt = Date.now();
         this.composer.scheduleDraftSync(cx, val.length === 0);
       }
@@ -475,10 +499,37 @@ export default class KelpieView extends View {
     this.focusComposerDeferred(cx, extendedRetry ? [0, 50, 120] : [0, 40]);
   }
 
+  currentMathStyle() {
+    const s = settings();
+    const t = tokyoNightTheme(theme(), s?.dark !== false);
+    const fontSize = Math.max(12.5, Math.min(14.5, Math.round((s?.ui_font_size || 13) * 0.78)));
+    return {
+      color: String(t?.foreground || "#c0caf5").trim().toLowerCase(),
+      fontSize,
+    };
+  }
+
+  copyCodeBlock(code, codeKey, cx) {
+    cx.write_to_clipboard(code || "");
+    this.copiedKey = codeKey;
+    this.rebuildRows();
+    this.preserveFocusAfterToggle(cx);
+    cx.notify();
+    cx.timer.after(1500, (timerCx) => {
+      if (this.copiedKey === codeKey && !this.closed) {
+        this.copiedKey = null;
+        this.rebuildRows();
+        timerCx.notify();
+      }
+    });
+  }
+
   rebuildRows() {
     const s = settings();
     const fontSize = Math.max(12, Math.min(16, Math.round((s?.ui_font_size || 13) * 0.78)));
     const monoSize = Math.max(11, Math.min(14, Math.round((s?.font_size || 14) * 0.65)));
+    const mathStyle = this.currentMathStyle();
+    this._lastRenderedMathStyle = `${mathStyle.color}|${mathStyle.fontSize}`;
     this.rows = buildFlatRows(this.timeline.items, {
       cwd: this.timeline.meta.cwd || this.viewProps.cwd || "",
       homeDir: home(),
@@ -493,9 +544,13 @@ export default class KelpieView extends View {
       copiedKey: this.copiedKey,
       mediaMeta: this.mediaMeta,
       fileExistsCache: this.fileExistsCache,
+      mathCache: this.mathCache,
+      mathColor: mathStyle.color,
+      mathFontSize: mathStyle.fontSize,
       rowCache: this.rowCache,
       fileExistsVersion: this.fileExistsVersion,
       mediaVersion: this.mediaVersion,
+      mathVersion: this.mathVersion,
       sessionStreaming: Boolean(this.timeline.meta?.streaming) && this.connState === "connected",
       now: Date.now(),
     });
@@ -945,18 +1000,7 @@ export default class KelpieView extends View {
       return;
     }
     if (row.kind === "code-hdr") {
-      cx.write_to_clipboard(row.code || "");
-      this.copiedKey = row.codeKey;
-      this.rebuildRows();
-      this.preserveFocusAfterToggle(cx);
-      cx.notify();
-      cx.timer.after(1500, (timerCx) => {
-        if (this.copiedKey === row.codeKey && !this.closed) {
-          this.copiedKey = null;
-          this.rebuildRows();
-          timerCx.notify();
-        }
-      });
+      this.copyCodeBlock(row.code || "", row.codeKey, cx);
       return;
     }
     if ((row.kind === "media-card" || row.kind === "tool-file") && row.filePath) {
@@ -986,6 +1030,73 @@ export default class KelpieView extends View {
     cx.notify();
   }
 
+  openUsagePanel(cx) {
+    this.picker = null;
+    this.usagePanel = {
+      loading: true,
+      error: "",
+      data: this.usagePanel?.data || null,
+      fetchedAt: Date.now(),
+    };
+    this.refreshUsagePanel(cx);
+  }
+
+  refreshUsagePanel(cx) {
+    if (!this.usagePanel) return;
+    const reqSeq = ++this.usageReqSeq;
+    this.usagePanel = {
+      ...this.usagePanel,
+      loading: true,
+      error: "",
+    };
+    cx.notify();
+
+    if (!this.client?.connected || !this.sessionId) {
+      this.usagePanel = {
+        ...this.usagePanel,
+        loading: false,
+        error: "Agent session is not connected.",
+      };
+      cx.notify();
+      return;
+    }
+
+    const sid = this.sessionId;
+    cx.spawn(async (taskCx) => {
+      try {
+        const res = await this.client.request(
+          "get_usage",
+          { sessionId: sid },
+          { cx: taskCx, timeoutMs: 15000 }
+        );
+        if (this.closed || !this.usagePanel || this.usageReqSeq !== reqSeq) return;
+        this.usagePanel = {
+          loading: false,
+          error: "",
+          data: res || null,
+          fetchedAt: Date.now(),
+        };
+      } catch (err) {
+        if (this.closed || !this.usagePanel || this.usageReqSeq !== reqSeq) return;
+        this.usagePanel = {
+          ...this.usagePanel,
+          loading: false,
+          error: String(err?.message ?? err),
+          fetchedAt: Date.now(),
+        };
+      }
+      if (!this.closed) taskCx.notify();
+    });
+  }
+
+  closeUsagePanel(cx) {
+    if (!this.usagePanel) return;
+    this.usageReqSeq += 1;
+    this.usagePanel = null;
+    this.focusComposerDeferred(cx);
+    cx.notify();
+  }
+
   handleEscapeAction(cx) {
     if (this.picker) {
       const isInline =
@@ -994,6 +1105,10 @@ export default class KelpieView extends View {
         this.picker.kind === "path" ||
         this.picker.kind === "search-inline";
       this.pickers.close(cx, !isInline);
+      return;
+    }
+    if (this.usagePanel) {
+      this.closeUsagePanel(cx);
       return;
     }
     if (this.session.activeApproval()) {
@@ -1133,6 +1248,13 @@ export default class KelpieView extends View {
 
     const s = settings();
     const t = tokyoNightTheme(theme(), s?.dark !== false);
+    const curMathStyleKey = `${String(t?.foreground || "#c0caf5").trim().toLowerCase()}|${Math.max(12.5, Math.min(14.5, Math.round((s?.ui_font_size || 13) * 0.78)))}`;
+    if (curMathStyleKey !== this._lastRenderedMathStyle) {
+      this.rebuildRows();
+      if (!checking() && this.client?.connected) {
+        this.session.scheduleMathResolve(cx);
+      }
+    }
     const layoutKey = shared("layout") ?? "__default__";
     if (layoutKey !== this._cachedLayoutKey) {
       this._cachedLayoutKey = layoutKey;
@@ -1195,6 +1317,15 @@ export default class KelpieView extends View {
         })
       : null;
 
+    const usageCard = this.usagePanel
+      ? renderUsagePanel(this.usagePanel, t, {
+          harness: this.timeline.meta.harness || this.viewProps.harness || "",
+          monoFamily,
+          onRefresh: (clickCx) => this.refreshUsagePanel(clickCx),
+          onClose: (clickCx) => this.closeUsagePanel(clickCx),
+        })
+      : null;
+
     const showCtrlCHint = this.ctrlCPendingUntil > Date.now();
     const attachmentStrip = renderAttachmentStrip(this, t, monoFamily);
     const { start: winStart, end: winEnd, topSpacerH, bottomSpacerH } = this.visibleWindowBounds();
@@ -1213,6 +1344,7 @@ export default class KelpieView extends View {
       onLinkClick: this._onLinkClick,
       onSelectionChange: this._onSelectionChange,
       onRowSizeChange: this._onRowSizeChange,
+      onCopyCode: this._onCopyCode,
     });
     const renderedRows = new Array(visibleRows.length);
     for (let i = 0; i < visibleRows.length; i++) {
@@ -1395,6 +1527,7 @@ export default class KelpieView extends View {
       )
       .when(Boolean(queueStrip), (el) => el.child(queueStrip))
       .when(Boolean(approvalCard), (el) => el.child(approvalCard))
+      .when(Boolean(usageCard), (el) => el.child(usageCard))
       .when(Boolean(pickerCard), (el) => el.child(pickerCard))
       .child(
         div()

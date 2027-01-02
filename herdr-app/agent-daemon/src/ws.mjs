@@ -446,7 +446,7 @@ export class WebSocketConnection extends EventEmitter {
   }
 
   #drainDeflateQueue() {
-    if (this.deflateBusy || !this.deflateStream) return;
+    if (this.closed || this.deflateBusy || !this.deflateStream || this.deflateStream.destroyed) return;
     const item = this.deflateQueue.shift();
     if (!item) {
       if (this.pendingCloseAfterDeflate) {
@@ -460,38 +460,56 @@ export class WebSocketConnection extends EventEmitter {
     this.deflateQueueBytes = Math.max(0, this.deflateQueueBytes - item.data.length);
     this.deflateBusy = true;
     const chunks = [];
-    const onData = (chunk) => chunks.push(chunk);
+    let settled = false;
     const stream = this.deflateStream;
-    stream.on("data", onData);
-    stream.write(item.data);
-    stream.flush(zlib.constants.Z_SYNC_FLUSH, () => {
+    const onData = (chunk) => chunks.push(chunk);
+    const onErr = () => {
+      if (settled) return;
+      settled = true;
       stream.off("data", onData);
+      stream.off("error", onErr);
       this.deflateBusy = false;
-      if (this.closed || this.socket.destroyed) {
-        this.deflateQueue.length = 0;
-        this.deflateQueueBytes = 0;
-        return;
-      }
-      let compressed = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
-      if (
-        compressed.length >= 4 &&
-        compressed[compressed.length - 4] === 0x00 &&
-        compressed[compressed.length - 3] === 0x00 &&
-        compressed[compressed.length - 2] === 0xff &&
-        compressed[compressed.length - 1] === 0xff
-      ) {
-        compressed = compressed.subarray(0, compressed.length - 4);
-      }
-      const frame = encodeFrame(item.opcode, compressed, { rsv1: true });
-      this.bytesSentWire += frame.length;
-      if (this.#canWrite(frame.length)) {
-        this.socket.write(frame);
-      }
-      if (this.deflateConfig.serverNoContextTakeover) {
-        stream.reset();
-      }
-      this.#drainDeflateQueue();
-    });
+      this.deflateQueue.length = 0;
+      this.deflateQueueBytes = 0;
+    };
+    stream.on("data", onData);
+    stream.once("error", onErr);
+    try {
+      stream.write(item.data);
+      stream.flush(zlib.constants.Z_SYNC_FLUSH, (flushErr) => {
+        if (settled) return;
+        settled = true;
+        stream.off("data", onData);
+        stream.off("error", onErr);
+        this.deflateBusy = false;
+        if (flushErr || this.closed || this.socket.destroyed || stream.destroyed) {
+          this.deflateQueue.length = 0;
+          this.deflateQueueBytes = 0;
+          return;
+        }
+        let compressed = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+        if (
+          compressed.length >= 4 &&
+          compressed[compressed.length - 4] === 0x00 &&
+          compressed[compressed.length - 3] === 0x00 &&
+          compressed[compressed.length - 2] === 0xff &&
+          compressed[compressed.length - 1] === 0xff
+        ) {
+          compressed = compressed.subarray(0, compressed.length - 4);
+        }
+        const frame = encodeFrame(item.opcode, compressed, { rsv1: true });
+        this.bytesSentWire += frame.length;
+        if (this.#canWrite(frame.length)) {
+          this.socket.write(frame);
+        }
+        if (this.deflateConfig.serverNoContextTakeover && !stream.destroyed) {
+          stream.reset();
+        }
+        this.#drainDeflateQueue();
+      });
+    } catch {
+      onErr();
+    }
   }
 
   #enqueueInbound(opcode, payload, compressed) {

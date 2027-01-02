@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_MAX_CACHE_BYTES = 128 * 1024 * 1024;
@@ -291,6 +292,145 @@ export function inferMediaKind(mimeType, filePath = "") {
   if (VIDEO_MIME_BY_EXT[ext]) return "video";
   if (AUDIO_MIME_BY_EXT[ext]) return "audio";
   return null;
+}
+
+const TEXT_MEDIA_RAW_ABS_PART =
+  "(?:file:\\/\\/\\/?(?:[^\\s`\"'<>()\\[\\]]|\\([^\\s`\"'<>()\\[\\]]*\\))+|[A-Za-z]:[\\\\/](?:[^\\s`\"'<>()\\[\\]]|\\([^\\s`\"'<>()\\[\\]]*\\))+|~(?!\\w)[\\\\/](?:[^\\s`\"'<>()\\[\\]]|\\([^\\s`\"'<>()\\[\\]]*\\))+|\\/(?:Users|home|tmp|var|opt|etc|mnt|private)\\/(?:[^\\s`\"'<>()\\[\\]]|\\([^\\s`\"'<>()\\[\\]]*\\))+)";
+const TEXT_MEDIA_BARE_ABS_RE = new RegExp(`(?<![A-Za-z0-9_:/\\\\])(${TEXT_MEDIA_RAW_ABS_PART})`, "gi");
+const TEXT_MEDIA_QUOTED_RE =
+  /["']((?:file:\/\/\/?|[A-Za-z]:[\\/]|~[\\/]|\/(?:Users|home|tmp|var|opt|etc|mnt|private)\/)[^"'\n]{2,260})["']/gi;
+
+function stripFencedCodeBlocks(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  const out = [];
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (const line of lines) {
+    if (!fenceChar) {
+      const open = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (open) {
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        continue;
+      }
+      out.push(line);
+    } else {
+      const close = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
+      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+function extractMarkdownLinkTargets(text) {
+  const targets = [];
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const start = text.indexOf("[", i);
+    if (start === -1) {
+      out += text.slice(i);
+      break;
+    }
+    const closeBracket = text.indexOf("](", start + 1);
+    if (closeBracket === -1) {
+      out += text.slice(i);
+      break;
+    }
+    let depth = 1;
+    let j = closeBracket + 2;
+    while (j < text.length && depth > 0) {
+      const ch = text[j];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+      j += 1;
+    }
+    if (depth !== 0) {
+      out += text.slice(i, closeBracket + 2);
+      i = closeBracket + 2;
+      continue;
+    }
+    const labelStart = start > 0 && text[start - 1] === "!" ? start - 1 : start;
+    out += text.slice(i, labelStart) + " ";
+    targets.push(text.slice(closeBracket + 2, j - 1));
+    i = j;
+  }
+  return { targets, stripped: out };
+}
+
+export function extractTextMediaPaths(text, cwd = "", homeDir = os.homedir()) {
+  const src = stripFencedCodeBlocks(text);
+  if (!src) return [];
+  const seen = new Set();
+  const out = [];
+
+  const addCandidate = (raw) => {
+    const cleaned = String(raw || "")
+      .trim()
+      .replace(/[),.;'"`>]+$/, "")
+      .replace(/^[<(`'"]+/, "");
+    if (!cleaned || cleaned.length > 320 || cleaned.includes("\0")) return;
+    if (/^https?:\/\//i.test(cleaned) || /^mailto:/i.test(cleaned) || /^data:/i.test(cleaned)) {
+      return;
+    }
+    const isFileUrl = /^file:\/\/\/?/i.test(cleaned);
+    let basePath = decodeFileUrl(cleaned);
+    if (/^\/[A-Za-z]:[\\/]/.test(basePath)) basePath = basePath.slice(1);
+    basePath = basePath.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, "");
+    const lineColMatch = /^(.+?):(\d+)(?:-\d+)?(?::\d+)?$/.exec(basePath);
+    if (lineColMatch && lineColMatch[1].length > 1 && inferMediaKind("", lineColMatch[1])) {
+      basePath = lineColMatch[1];
+    }
+    if (!basePath || !inferMediaKind("", basePath)) return;
+
+    const isTilde = basePath === "~" || basePath.startsWith("~/") || basePath.startsWith("~\\");
+    if (isTilde && homeDir) {
+      basePath = basePath === "~" ? homeDir : path.join(homeDir, basePath.slice(2));
+    }
+    const hasWinDrive = /^[A-Za-z]:[\\/]/.test(basePath);
+    const hasSlash = basePath.includes("/") || basePath.includes("\\");
+    if (!isFileUrl && !hasWinDrive && !hasSlash && !cwd) return;
+
+    const abs = path.isAbsolute(basePath)
+      ? path.resolve(basePath)
+      : cwd
+        ? path.resolve(cwd, basePath)
+        : "";
+    if (!abs || !inferMediaKind("", abs)) return;
+    const norm = normalizeSlashes(abs);
+    const key = norm.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(norm);
+  };
+
+  const { targets, stripped: withoutMdLinks } = extractMarkdownLinkTargets(src);
+  for (const url of targets) {
+    if (!/^https?:\/\//i.test(url) && !/^mailto:/i.test(url) && !/^#/i.test(url)) {
+      addCandidate(url);
+    }
+  }
+
+  const codeSpanRe = /`([^`\n]{2,260})`/g;
+  let m;
+  while ((m = codeSpanRe.exec(withoutMdLinks)) !== null) {
+    addCandidate(m[1].trim());
+  }
+
+  TEXT_MEDIA_QUOTED_RE.lastIndex = 0;
+  while ((m = TEXT_MEDIA_QUOTED_RE.exec(withoutMdLinks)) !== null) {
+    addCandidate(m[1]);
+  }
+
+  TEXT_MEDIA_BARE_ABS_RE.lastIndex = 0;
+  while ((m = TEXT_MEDIA_BARE_ABS_RE.exec(withoutMdLinks)) !== null) {
+    addCandidate(m[1]);
+  }
+
+  return out;
 }
 
 export function inferMimeType(mimeType, filePath = "", kind = null) {

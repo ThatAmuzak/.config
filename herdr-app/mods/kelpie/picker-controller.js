@@ -121,6 +121,7 @@ export class PickerController {
 
   openModelRefPicker(cx) {
     const v = this.view;
+    v.usagePanel = null;
     const savedRange = v.input.selected_range();
     const harness = v.timeline.meta.harness || v.viewProps.harness || "pi";
     const localModels = (v.timeline.meta.availableModels || []).map((m) => ({
@@ -171,6 +172,7 @@ export class PickerController {
 
   openModelSwitchPicker(cx) {
     const v = this.view;
+    v.usagePanel = null;
     const savedRange = v.input.selected_range();
     const harness = v.timeline.meta.harness || v.viewProps.harness || "pi";
     const sessionModels = (v.timeline.meta.availableModels || []).map((m) => ({
@@ -217,6 +219,7 @@ export class PickerController {
 
   openResumePicker(cx) {
     const v = this.view;
+    v.usagePanel = null;
     const savedRange = v.input.selected_range();
     const harness = v.timeline.meta.harness || v.viewProps.harness || "pi";
     const cwd = v.timeline.meta.cwd || v.viewProps.cwd || activeFallbackCwd();
@@ -264,6 +267,7 @@ export class PickerController {
 
   openSearchPicker(cx, initialQuery = "") {
     const v = this.view;
+    v.usagePanel = null;
     const savedRange = v.input.selected_range();
     const index = buildTimelineSearchIndex(v.rows);
     const query = String(initialQuery || "");
@@ -286,6 +290,7 @@ export class PickerController {
 
   openTreePicker(cx) {
     const v = this.view;
+    v.usagePanel = null;
     const savedRange = v.input.selected_range();
     const caps = v.timeline.meta.capabilities || {};
     const harness = v.timeline.meta.harness || v.viewProps.harness || "pi";
@@ -587,12 +592,17 @@ export class PickerController {
       this.close(cx, true);
       if (!v.sessionId || !v.client?.connected) return;
       const sid = v.sessionId;
+      v.composer.invalidatePendingDraftSync();
+      v.composer.setProgrammaticValue("", 0);
+      v.lastSyncedDraftText = "";
+      v.lastLocalEditAt = 0;
       cx.spawn(async (taskCx) => {
         try {
           await v.client.request(
             "switch_session",
             {
               sessionId: sid,
+              clientId: v.clientId,
               sessionPath: item.sessionPath || undefined,
               conversationId: item.sessionId || item.id || undefined,
             },
@@ -646,6 +656,8 @@ export class PickerController {
           } else {
             if (typeof res?.editorText === "string" && res.editorText.length > 0) {
               v.composer.setValue(res.editorText, res.editorText.length, true);
+              v.lastLocalEditAt = Date.now();
+              v.composer.scheduleDraftSync(taskCx, false);
               v.input.focus();
             }
             notify({

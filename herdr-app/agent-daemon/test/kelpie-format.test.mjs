@@ -411,6 +411,7 @@ test("extractMediaPaths and collectUnresolvedMediaPaths handle markdown, code sp
   const cached = new Map([["c:/tmp/missing.png", null]]);
   const unresolved = collectUnresolvedMediaPaths(items, "C:/repo", "", cached);
   assert.deepEqual(unresolved, [
+    "C:/tmp/a.png",
     "C:/tmp/b.mp4",
     "C:/tmp/no-preview.png",
     "C:/tmp/c.mp3",
@@ -506,9 +507,9 @@ test("buildFlatRows emits exact-height media-card rows only for structured or ve
   assert.equal(rows.filter((r) => r.kind === "user").length, 0);
 
   const cards = rows.filter((r) => r.kind === "media-card");
-  assert.equal(cards.length, 4);
+  assert.equal(cards.length, 5);
   assert.equal(cards.some((c) => c.filePath.includes("missing.png")), false);
-  assert.equal(cards.filter((c) => c.mediaKind === "image").length, 1);
+  assert.equal(cards.filter((c) => c.mediaKind === "image").length, 2);
 
   const imgCard = cards.find((c) => c.mediaKind === "image");
   assert.equal(imgCard.previewPath, "data/agent-daemon/media-cache/abc.png");
@@ -736,7 +737,7 @@ test("linkifyLocalFileMarkdown ignores bare filenames and linkifies explicit/rel
   );
 });
 
-test("inline image previews render only for user-sent attachments, read tool images, and structured media blocks", () => {
+test("inline image previews render for user/assistant text, attachments, read tool images, and structured media blocks (not shell/write/errored read)", () => {
   const mediaMeta = new Map([
     [
       "c:/tmp/foo.png",
@@ -759,12 +760,20 @@ test("inline image previews render only for user-sent attachments, read tool ima
     { id: "ls1", role: "tool", toolCallId: "ls1", toolName: "bash", status: "done", output: "ls output: C:\\tmp\\foo.png" },
     { id: "wr1", role: "tool", toolCallId: "wr1", toolName: "write", status: "done", filePath: "C:/tmp/foo.png", output: "Wrote C:/tmp/foo.png" },
     { id: "rd-err", role: "tool", toolCallId: "rd-err", toolName: "read", status: "error", filePath: "C:/tmp/foo.png", output: "ENOENT" },
-    { id: "u-txt", role: "user", text: "Check C:/tmp/foo.png" },
-    { id: "a-txt", role: "assistant", done: true, blocks: [{ type: "text", text: "Found ![foo](file:///C:/tmp/foo.png) and `C:/tmp/foo.png`." }] },
   ];
   assert.deepEqual(collectUnresolvedMediaPaths(negativeItems, "C:/repo"), []);
   const negRows = buildFlatRows(negativeItems, { cwd: "C:/repo", mediaMeta });
   assert.equal(negRows.filter((r) => r.kind === "media-card").length, 0);
+
+  const textPositiveItems = [
+    { id: "u-txt", role: "user", text: "Check C:/tmp/foo.png" },
+    { id: "a-txt", role: "assistant", done: true, blocks: [{ type: "text", text: "Found ![foo](file:///C:/tmp/foo.png) and `C:/tmp/foo.png`." }] },
+  ];
+  assert.deepEqual(collectUnresolvedMediaPaths(textPositiveItems, "C:/repo"), ["C:/tmp/foo.png"]);
+  const textPosRows = buildFlatRows(textPositiveItems, { cwd: "C:/repo", mediaMeta });
+  const textPosCards = textPosRows.filter((r) => r.kind === "media-card");
+  assert.equal(textPosCards.length, 2);
+  assert.ok(textPosCards.every((c) => c.mediaKind === "image" && c.previewPath === "data/agent-daemon/media-cache/foo.png"));
 
   const positiveItems = [
     { id: "u-att", role: "user", text: "What is this?", media: [{ kind: "image", path: "C:/tmp/foo.png", name: "foo.png" }] },

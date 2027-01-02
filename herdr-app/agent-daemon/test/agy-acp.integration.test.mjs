@@ -1376,7 +1376,13 @@ rl.on("line", (line) => {
     await waitUntil(() => events.some((e) => e.type === "text_delta" && e.delta.includes("p1-part1")));
     const steerRes = await adapter.steer("STEER_INJECT");
     assert.equal(steerRes.steered, true);
-    assert.equal(events.some((e) => e.type === "user_message" && e.delivery === "steer"), true);
+    assert.equal(events.some((e) => e.type === "user_message" && e.delivery === "steer"), false);
+    assert.ok(
+      events.some(
+        (e) => e.type === "queue_update" && Array.isArray(e.steering) && e.steering[0] === "STEER_INJECT"
+      ),
+      "Steer should appear immediately in queue_update before ingestion"
+    );
 
     const turnDone = await waitUntil(() => events.find((e) => e.type === "turn_completed"));
     assert.equal(turnDone.aborted, false);
@@ -1384,6 +1390,11 @@ rl.on("line", (line) => {
     assert.equal(turnDone.usage.totalTokens, 210);
     assert.equal(turnDone.usage.inputTokens, 150);
     assert.equal(turnDone.usage.outputTokens, 50);
+    const steerMsgIdx = events.findIndex((e) => e.type === "user_message" && e.delivery === "steer");
+    const steeredReplyIdx = events.findIndex(
+      (e) => e.type === "text_delta" && e.delta.includes("steered-ok cancel=0")
+    );
+    assert.ok(steerMsgIdx !== -1 && steeredReplyIdx !== -1 && steerMsgIdx < steeredReplyIdx);
     assert.ok(
       events.some((e) => e.type === "message_end" && e.text.includes("steered-ok cancel=0")),
       "Steered prompt should complete without issuing session/cancel"
@@ -1406,7 +1417,170 @@ rl.on("line", (line) => {
     assert.equal(adapter.streaming, true);
     const survivedTurn = await waitUntil(() => events.find((e) => e.type === "turn_completed"));
     assert.equal(survivedTurn.aborted, false);
+    assert.equal(
+      events.some((e) => e.type === "user_message" && e.delivery === "steer" && e.text === "STEER_32603"),
+      false,
+      "Rejected -32603 steer should be removed from pendingSteers and never emitted"
+    );
     assert.ok(events.some((e) => e.type === "message_end" && e.text.includes("primary-survived")));
+  } finally {
+    await adapter.close();
+    removeDirQuietly(dir);
+  }
+});
+
+test("agy-acp defers mid-turn steer user_message until after in-flight tool batch completes and before post-steer output", async () => {
+  const dir = makeTempDir("agent-daemon-agy-steer-order-");
+  const fakeAcpPath = path.join(dir, "fake-steer-order-acp.mjs");
+
+  const fakeCode = `
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin });
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+let activeSessionId = "s-order-1";
+let p1Id = null;
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === undefined) return;
+  switch (msg.method) {
+    case "initialize":
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      break;
+    case "session/new":
+      write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: activeSessionId, configOptions: [] } });
+      break;
+    case "session/prompt": {
+      const text = msg.params.prompt?.[0]?.text || "";
+      if (text === "PRIMARY_TOOL") {
+        p1Id = msg.id;
+        write({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: activeSessionId,
+            update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Pre-tool thought" }, messageId: "m1" },
+          },
+        });
+        write({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: activeSessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-pre-1",
+              kind: "execute",
+              title: "Run check",
+              rawInput: { command: "echo hi" },
+            },
+          },
+        });
+        break;
+      }
+      if (text === "STEER_AFTER_TOOL") {
+        const firstId = p1Id;
+        p1Id = null;
+        // Finish the in-flight tool call BEFORE emitting post-steer thinking/reply.
+        setTimeout(() => {
+          write({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: activeSessionId,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc-pre-1",
+                status: "completed",
+                content: [{ type: "content", content: { type: "text", text: "hi" } }],
+              },
+            },
+          });
+          write({ jsonrpc: "2.0", id: firstId, result: { stopReason: "end_turn" } });
+        }, 25);
+        setTimeout(() => {
+          write({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: activeSessionId,
+              update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Post-steer thought" }, messageId: "m2" },
+            },
+          });
+          write({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: activeSessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Post-steer reply" }, messageId: "m2" },
+            },
+          });
+          write({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        }, 55);
+        break;
+      }
+      write({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      break;
+    }
+    case "session/close":
+      write({ jsonrpc: "2.0", id: msg.id, result: {} });
+      break;
+    default:
+      write({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "unsupported" } });
+  }
+});
+`;
+  fs.writeFileSync(fakeAcpPath, fakeCode, "utf8");
+
+  const events = [];
+  const adapter = new AgyAcpAdapter({
+    id: "steer-order-1",
+    cwd: dir,
+    config: { daemonVersion: "0.1.0" },
+    options: { skipPermissions: true },
+    internal: { spawnCommand: process.execPath, spawnArgs: [fakeAcpPath] },
+    onEvent: (ev) => events.push(ev),
+    onFileEdited: () => {},
+  });
+
+  try {
+    await adapter.start();
+    await adapter.prompt("PRIMARY_TOOL");
+    await waitUntil(() => events.some((e) => e.type === "tool_start" && e.toolCallId === "tc-pre-1"));
+
+    await adapter.steer("STEER_AFTER_TOOL");
+    // Immediately after steer(), queue_update is populated and NO steer user_message is emitted yet.
+    assert.equal(events.some((e) => e.type === "user_message" && e.delivery === "steer"), false);
+    const lastQueue = [...events].reverse().find((e) => e.type === "queue_update");
+    assert.deepEqual(lastQueue?.steering, ["STEER_AFTER_TOOL"]);
+
+    await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+
+    const toolDoneIdx = events.findIndex((e) => e.type === "tool_done" && e.toolCallId === "tc-pre-1");
+    const steerIdx = events.findIndex(
+      (e) => e.type === "user_message" && e.delivery === "steer" && e.text === "STEER_AFTER_TOOL"
+    );
+    const queueClearIdx = events.findIndex(
+      (e, i) => i > steerIdx && e.type === "queue_update" && e.steering.length === 0
+    );
+    const postThinkIdx = events.findIndex(
+      (e) => e.type === "thinking_delta" && e.delta.includes("Post-steer thought")
+    );
+    const postTextIdx = events.findIndex(
+      (e) => e.type === "text_delta" && e.delta.includes("Post-steer reply")
+    );
+
+    assert.ok(toolDoneIdx !== -1, "tool_done expected");
+    assert.ok(steerIdx !== -1, "flushed steer user_message expected");
+    assert.ok(queueClearIdx !== -1, "queue clear expected");
+    assert.ok(postThinkIdx !== -1 && postTextIdx !== -1, "post-steer thinking/reply expected");
+    assert.ok(toolDoneIdx < steerIdx, "steer bubble must appear AFTER in-flight tool_done");
+    assert.ok(steerIdx < postThinkIdx, "steer bubble must appear BEFORE post-steer thinking");
+    assert.ok(postThinkIdx < postTextIdx, "post-steer thinking must precede reply");
   } finally {
     await adapter.close();
     removeDirQuietly(dir);

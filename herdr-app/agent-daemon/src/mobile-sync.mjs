@@ -110,8 +110,30 @@ export function compactSummary(summary) {
   if (summary.draft && typeof summary.draft === "object" && typeof summary.draft.text === "string" && summary.draft.text.length > 0) {
     out.dr = {
       text: summary.draft.text,
+      rev: Number.isInteger(summary.draft.rev) ? summary.draft.rev : (summary.draftRev ?? 0),
+      reason: typeof summary.draft.reason === "string" && summary.draft.reason ? summary.draft.reason : "edit",
       updatedAt: Number.isFinite(summary.draft.updatedAt) ? summary.draft.updatedAt : 0,
       sourceClientId: summary.draft.sourceClientId || null,
+    };
+  }
+  const ds = summary.draftState;
+  const dsRev = Number.isInteger(ds?.rev)
+    ? ds.rev
+    : Number.isInteger(summary.draftRev)
+      ? summary.draftRev
+      : 0;
+  if (dsRev > 0) {
+    out.ds = {
+      text: typeof ds?.text === "string" ? ds.text : (summary.draft?.text || ""),
+      rev: dsRev,
+      reason:
+        typeof ds?.reason === "string" && ds.reason
+          ? ds.reason
+          : summary.draft?.text
+            ? "edit"
+            : "clear",
+      updatedAt: Number.isFinite(ds?.updatedAt) ? ds.updatedAt : (summary.draft?.updatedAt || 0),
+      sourceClientId: ds?.sourceClientId ?? summary.draft?.sourceClientId ?? null,
     };
   }
   if (summary.capabilities && typeof summary.capabilities === "object") {
@@ -164,7 +186,7 @@ export function diffCompactSummary(prev, next) {
   let changed = false;
   const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
   for (const k of keys) {
-    if (k === "id" || k === "seq" || k === "dr") continue;
+    if (k === "id" || k === "seq" || k === "dr" || k === "ds") continue;
     const pv = prev[k];
     const nv = next[k];
     if (!deepEqual(pv, nv)) {
@@ -209,6 +231,7 @@ export function projectEventToMobileOp(event, timeline, { checkpoint = false } =
       if (event.stopReason) op.sr = event.stopReason;
       if (event.errorMessage) op.err = event.errorMessage;
       if (Array.isArray(event.media) && event.media.length > 0) op.med = event.media;
+      if (event.ts) op.ts = event.ts;
       if (checkpoint) {
         const item = timeline?.assistantById?.get(msgId);
         const rawText = typeof event.text === "string" ? event.text : (item?.text ?? "");
@@ -294,6 +317,7 @@ export function projectEventToMobileOp(event, timeline, { checkpoint = false } =
       if (Number.isFinite(event.durationMs)) op.ms = event.durationMs;
       if (event.filePath) op.fp = event.filePath;
       if (toolName && toolName !== "tool") op.n = toolName;
+      if (event.ts) op.ts = event.ts;
       if (checkpoint) {
         const { args, argsTruncated } = projectSlimArgs(event.args ?? existing?.args);
         if (args) op.arg = args;
@@ -333,6 +357,13 @@ export function projectEventToMobileOp(event, timeline, { checkpoint = false } =
       if (event.aborted) op.ab = true;
       if (event.error) op.err = typeof event.error === "string" ? event.error : String(event.error);
       if (event.usage) op.u = event.usage;
+      const dur = Number.isFinite(event.turnDurationMs)
+        ? event.turnDurationMs
+        : Number.isFinite(event.usage?.turnDurationMs)
+          ? event.usage.turnDurationMs
+          : null;
+      if (dur !== null) op.dur = dur;
+      if (event.ts) op.ts = event.ts;
       return op;
     }
 
@@ -678,6 +709,7 @@ export class MobileSyncBuffer {
         entry.coalescer.flush();
         const compact = compactSummary(entry.timeline.getSummary());
         this.lastSummaries.set(nextFocused, compact);
+        result.session = compact;
 
         const wantsSlice = forceTail === true || cursor !== undefined || !wasTracked;
         if (wantsSlice) {
@@ -685,7 +717,6 @@ export class MobileSyncBuffer {
           const slice = this.#buildSyncSlice(entry, cursor, tailLimit, {
             forceTail: forceTail === true || (!wasTracked && cursor === undefined),
           });
-          result.session = compact;
           result.slice = slice;
           if (hadCatchupNeeded && slice.mode !== "tail") {
             const catchup = this.#buildSessionCatchup(nextFocused);

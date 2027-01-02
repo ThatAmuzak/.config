@@ -1,6 +1,23 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, TextView } from "gpui-base";
-import { folderDisplay, formatUsageInt, isMediaFilePath } from "./format.js";
+import {
+  folderDisplay,
+  formatLocalTimestamp,
+  formatUsageInt,
+  formatWorkedDuration,
+  isMediaFilePath,
+} from "./format.js";
+
+function renderTimestamp(ts, t, ctx) {
+  const label = formatLocalTimestamp(ts);
+  if (!label) return null;
+  return div()
+    .flex_none()
+    .font_family(ctx.monoFamily)
+    .text_size(10)
+    .text_color(t.fgMuted || t.dim)
+    .child(label);
+}
 
 function escapeHtml(raw) {
   const s = String(raw ?? "");
@@ -682,65 +699,281 @@ function renderUsageCard(row, t, monoFamily) {
     );
 }
 
+function renderMathSurface(item, t, ctx, opts = {}) {
+  const isDisplay = Boolean(item.display);
+  const inBubble = Boolean(opts.inBubble);
+  const bgColor = inBubble ? t.chrome : t.surface;
+  const borderColor = item.error ? t.ansi1 + "55" : t.border;
+  const padX = isDisplay ? 12 : 8;
+  const padY = isDisplay ? 9 : 4;
+  const hasSvg = Boolean(item.svgPath && !item.error && item.svgW > 0 && item.svgH > 0);
+  const inner = hasSvg
+    ? div()
+        .w_full()
+        .min_w(0)
+        .flex()
+        .items_center()
+        .when(isDisplay, (el) => el.justify_center())
+        .when(!isDisplay, (el) => el.justify_start())
+        .overflow_hidden()
+        .child(image(item.svgPath).w(item.svgW).h(item.svgH).flex_none())
+    : v_flex()
+        .w_full()
+        .min_w(0)
+        .gap(2)
+        .child(
+          div()
+            .w_full()
+            .min_w(0)
+            .font_family(ctx.monoFamily)
+            .text_size(Math.max(10.5, ctx.monoSize - 0.5))
+            .text_color(item.error ? t.ansi1 : t.muted)
+            .child(
+              selectablePlainText(
+                `${opts.idPrefix || "math"}:raw`,
+                isDisplay ? `$$ ${item.tex || ""} $$` : `$${item.tex || ""}$`,
+                ctx.onSelectionChange,
+                opts.row || null,
+                opts.cacheProp || "_html"
+              )
+            )
+        )
+        .when(Boolean(item.error), (el) =>
+          el.child(
+            div()
+              .text_size(9.5)
+              .italic()
+              .text_color(t.ansi1)
+              .child(`Math render fallback: ${item.error}`)
+          )
+        );
+
+  return div()
+    .w_full()
+    .min_w(0)
+    .px(padX)
+    .py(padY)
+    .rounded(isDisplay ? 7 : 5)
+    .bg(bgColor)
+    .border_1()
+    .border_color(borderColor)
+    .overflow_hidden()
+    .child(inner);
+}
+
 const ROW_RENDERERS = {
   spacer: (row) => div().h(row.height).w_full(),
 
   user: (row, t, ctx) => {
     const delivery = row.item?.delivery;
-    const userAccent =
-      delivery === "steer" ? t.ansi3 : delivery === "followUp" ? t.ansi6 : t.ansi4 || t.accent;
-    const userBg =
-      delivery === "steer" ? t.ansi3 + "14" : delivery === "followUp" ? t.ansi6 + "14" : t.surface;
+    const hcSender = row.hcSender || null;
+    const userAccent = hcSender
+      ? t.ansi5 || t.accent
+      : delivery === "steer"
+        ? t.ansi3
+        : delivery === "followUp"
+          ? t.ansi6
+          : t.ansi4 || t.accent;
+    const userBg = hcSender
+      ? (t.ansi5 || t.accent) + "14"
+      : delivery === "steer"
+        ? t.ansi3 + "14"
+        : delivery === "followUp"
+          ? t.ansi6 + "14"
+          : t.surface;
+    const hasBadge = Boolean(delivery && delivery !== "prompt");
+    const tsEl = renderTimestamp(row.ts ?? row.item?.ts, t, ctx);
+    const segments = Array.isArray(row.segments) && row.segments.length > 0
+      ? row.segments
+      : [{ type: "md", text: row.item?.text || "" }];
     return ctx.attachRowSize(
       row.key,
       div()
-      .id(`sz-${row.key}`)
-      .w_full()
-      .min_w(0)
-      .pl(16)
-      .pr(22)
-      .py(3)
-      .child(
-        v_flex()
-          .w_full()
-          .min_w(0)
-          .px(12)
-          .py(8)
-          .gap(4)
-          .rounded(7)
-          .bg(userBg)
-          .border_l_2()
-          .border_color(userAccent)
-          .when(Boolean(delivery && delivery !== "prompt"), (el) =>
-            el.child(
-              h_flex()
-                .gap(6)
-                .items_center()
-                .child(
-                  div()
-                    .px(5)
-                    .h(16)
-                    .flex()
-                    .items_center()
-                    .rounded(4)
-                    .bg(delivery === "steer" ? t.ansi3 + "24" : t.ansi6 + "24")
-                    .text_size(9.5)
-                    .font_semibold()
-                    .text_color(delivery === "steer" ? t.ansi3 : t.ansi6)
-                    .child(delivery === "steer" ? "STEER" : "FOLLOW-UP")
-                )
+        .id(`sz-${row.key}`)
+        .w_full()
+        .min_w(0)
+        .pl(16)
+        .pr(22)
+        .py(3)
+        .child(
+          v_flex()
+            .w_full()
+            .min_w(0)
+            .px(12)
+            .py(8)
+            .gap(6)
+            .rounded(7)
+            .bg(userBg)
+            .border_l_2()
+            .border_color(userAccent)
+            .when(Boolean(hcSender) || hasBadge || Boolean(tsEl), (el) =>
+              el.child(
+                h_flex()
+                  .w_full()
+                  .gap(6)
+                  .items_center()
+                  .when(Boolean(hcSender), (h) =>
+                    h
+                      .child(
+                        div()
+                          .px(5)
+                          .h(16)
+                          .flex()
+                          .items_center()
+                          .rounded(4)
+                          .bg((t.ansi5 || t.accent) + "24")
+                          .text_size(9.5)
+                          .font_semibold()
+                          .text_color(t.ansi5 || t.accent)
+                          .child("SUBAGENT")
+                      )
+                      .when(Boolean(hcSender?.name), (hh) =>
+                        hh.child(
+                          div()
+                            .text_size(10.5)
+                            .font_semibold()
+                            .text_color(t.fgMuted)
+                            .child(hcSender.name)
+                        )
+                      )
+                  )
+                  .when(hasBadge, (h) =>
+                    h.child(
+                      div()
+                        .px(5)
+                        .h(16)
+                        .flex()
+                        .items_center()
+                        .rounded(4)
+                        .bg(delivery === "steer" ? t.ansi3 + "24" : t.ansi6 + "24")
+                        .text_size(9.5)
+                        .font_semibold()
+                        .text_color(delivery === "steer" ? t.ansi3 : t.ansi6)
+                        .child(delivery === "steer" ? "STEER" : "FOLLOW-UP")
+                    )
+                  )
+                  .child(div().flex_1())
+                  .when(Boolean(tsEl), (h) => h.child(tsEl))
+              )
             )
-          )
-          .child(
-            div()
-              .w_full()
-              .min_w(0)
-              .font_family(ctx.monoFamily)
-              .text_size(ctx.fontSize)
-              .text_color(t.foreground)
-              .child(selectablePlainText(`${row.key}:u`, row.item?.text || "", ctx.onSelectionChange, row))
-          )
-      )
+            .children(
+              segments.map((seg, si) => {
+                if (seg.type === "math-block" || seg.type === "math-chip") {
+                  return renderMathSurface(seg, t, ctx, {
+                    inBubble: true,
+                    idPrefix: `${row.key}:m:${si}`,
+                    row,
+                    cacheProp: `_htmlM${si}`,
+                  });
+                }
+                if (seg.type === "code") {
+                  return v_flex()
+                    .w_full()
+                    .min_w(0)
+                    .rounded(6)
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                      h_flex()
+                        .id(`ucode-hdr-${row.key}-${si}`)
+                        .w_full()
+                        .h(24)
+                        .px(9)
+                        .gap(8)
+                        .items_center()
+                        .bg(t.raised)
+                        .border_b_1()
+                        .border_color(t.border)
+                        .cursor_pointer()
+                        .when(Boolean(ctx.onCopyCode), (el) =>
+                          el.on_click((e, clickCx) => {
+                            e?.stop_propagation?.();
+                            ctx.onCopyCode(seg.code || "", seg.codeKey || `${row.key}:c:${si}`, clickCx);
+                          })
+                        )
+                        .text_size(10.5)
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .truncate()
+                            .font_family(ctx.monoFamily)
+                            .text_color(t.ansi6 || t.dim)
+                            .child(seg.lang || "text")
+                        )
+                        .child(
+                          div()
+                            .flex_none()
+                            .px(6)
+                            .h(16)
+                            .flex()
+                            .items_center()
+                            .rounded(4)
+                            .bg(seg.copied ? t.ansi2 + "28" : t.surface)
+                            .border_1()
+                            .border_color(seg.copied ? t.ansi2 + "55" : t.border)
+                            .text_size(9.5)
+                            .font_medium()
+                            .text_color(seg.copied ? t.ansi2 : t.muted)
+                            .child(seg.copied ? "Copied" : "Copy")
+                        )
+                    )
+                    .child(
+                      div()
+                        .w_full()
+                        .min_w(0)
+                        .px(10)
+                        .py(6)
+                        .bg(t.chrome)
+                        .font_family(ctx.monoFamily)
+                        .text_size(ctx.monoSize)
+                        .text_color(t.foreground)
+                        .child(
+                          selectablePlainText(
+                            `${row.key}:uc:${si}`,
+                            seg.bodyText || seg.code || " ",
+                            ctx.onSelectionChange,
+                            row,
+                            `_htmlC${si}`
+                          )
+                        )
+                    )
+                    .when(Boolean(seg.truncated > 0), (el) =>
+                      el.child(
+                        div()
+                          .w_full()
+                          .px(10)
+                          .pb(6)
+                          .bg(t.chrome)
+                          .font_family(ctx.monoFamily)
+                          .text_size(ctx.monoSize - 1)
+                          .text_color(t.dim)
+                          .child(`… ${seg.truncated} more lines (click header to copy all)`)
+                      )
+                    );
+                }
+                let tv = TextView.markdown(`${row.key}:um:${si}`, seg.text || "")
+                  .selectable(true)
+                  .raw_html(false)
+                  .w_full()
+                  .min_w(0);
+                if (ctx.onSelectionChange) {
+                  tv = tv.on_selection_change(ctx.onSelectionChange);
+                }
+                if (ctx.onLinkClick) {
+                  tv = tv.on_link_click(ctx.onLinkClick);
+                }
+                return div()
+                  .w_full()
+                  .min_w(0)
+                  .font_family(ctx.monoFamily)
+                  .text_size(ctx.fontSize)
+                  .text_color(t.foreground)
+                  .child(tv);
+              })
+            )
+        )
     );
   },
 
@@ -807,6 +1040,7 @@ const ROW_RENDERERS = {
 
   "cot-hdr": (row, t, ctx) => {
     const cotColor = t.purple || t.ansi5 || t.accent;
+    const tsEl = renderTimestamp(row.ts, t, ctx);
     return ctx.attachRowClick(
       row.key,
       div()
@@ -851,6 +1085,7 @@ const ROW_RENDERERS = {
             )
             .when(!row.collapsed, (el) => el.child(div().flex_1()))
             .child(div().flex_none().text_size(10).text_color(t.fgMuted || t.dim).child("Ctrl+T"))
+            .when(Boolean(tsEl), (el) => el.child(tsEl))
         )
     );
   },
@@ -897,6 +1132,16 @@ const ROW_RENDERERS = {
     if (ctx.onLinkClick) {
       tv = tv.on_link_click(ctx.onLinkClick);
     }
+    const tsEl = renderTimestamp(row.ts, t, ctx);
+    const inner = tsEl
+      ? h_flex()
+          .w_full()
+          .min_w(0)
+          .gap(10)
+          .items_start()
+          .child(div().flex_1().min_w(0).child(tv))
+          .child(div().flex_none().pt(2).child(tsEl))
+      : tv;
     return ctx.attachRowSize(
       row.key,
       div()
@@ -909,7 +1154,57 @@ const ROW_RENDERERS = {
       .font_family(ctx.monoFamily)
       .text_size(ctx.fontSize)
       .text_color(t.foreground)
-      .child(tv)
+      .child(inner)
+    );
+  },
+
+  "math-block": (row, t, ctx) => {
+    const tsEl = renderTimestamp(row.ts, t, ctx);
+    const surface = renderMathSurface(row, t, ctx, { idPrefix: row.key, row });
+    const inner = tsEl
+      ? h_flex()
+          .w_full()
+          .min_w(0)
+          .gap(10)
+          .items_start()
+          .child(div().flex_1().min_w(0).child(surface))
+          .child(div().flex_none().pt(2).child(tsEl))
+      : surface;
+    return ctx.attachRowSize(
+      row.key,
+      div()
+        .id(`sz-${row.key}`)
+        .w_full()
+        .min_w(0)
+        .pl(16)
+        .pr(22)
+        .py(3)
+        .child(inner)
+    );
+  },
+
+  "math-chip": (row, t, ctx) => {
+    const tsEl = renderTimestamp(row.ts, t, ctx);
+    const surface = renderMathSurface(row, t, ctx, { idPrefix: row.key, row });
+    const inner = tsEl
+      ? h_flex()
+          .w_full()
+          .min_w(0)
+          .gap(10)
+          .items_start()
+          .child(div().flex_1().min_w(0).child(surface))
+          .child(div().flex_none().pt(2).child(tsEl))
+      : surface;
+    return ctx.attachRowSize(
+      row.key,
+      div()
+        .id(`sz-${row.key}`)
+        .w_full()
+        .min_w(0)
+        .pl(16)
+        .pr(22)
+        .py(2)
+        .child(inner)
     );
   },
 
@@ -1001,6 +1296,7 @@ const ROW_RENDERERS = {
 
   "tool-hdr": (row, t, ctx) => {
     const tone = statusTone(row.status, t);
+    const tsEl = renderTimestamp(row.ts, t, ctx);
     return ctx.attachRowSize(
       row.key,
       ctx.attachRowClick(
@@ -1092,6 +1388,9 @@ const ROW_RENDERERS = {
             )
             .when(Boolean(row.durationText), (el) =>
               el.child(div().flex_none().pt(1).text_size(10.5).text_color(t.dim).child(row.durationText))
+            )
+            .when(Boolean(tsEl), (el) =>
+              el.child(div().flex_none().pt(1).child(tsEl))
             )
         )
       )
@@ -1253,6 +1552,38 @@ const ROW_RENDERERS = {
 
   "usage-card": (row, t, ctx) => renderUsageCard(row, t, ctx.monoFamily),
 
+  "turn-summary": (row, t, ctx) => {
+    const label = row.text || formatWorkedDuration(row.durationMs);
+    return div()
+      .w_full()
+      .min_w(0)
+      .pl(16)
+      .pr(22)
+      .py(4)
+      .h(row.height)
+      .flex()
+      .items_center()
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .gap(8)
+          .items_center()
+          .child(div().flex_1().h(1).bg(t.border))
+          .when(Boolean(label), (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .font_family(ctx.monoFamily)
+                .text_size(10.5)
+                .text_color(t.fgMuted || t.dim)
+                .child(label)
+            )
+          )
+          .child(div().flex_1().h(1).bg(t.border))
+      );
+  },
+
   notice: (row, t, ctx) => {
     const color = row.level === "warning" ? t.ansi3 : row.level === "error" ? t.ansi1 : t.muted;
     return ctx.attachRowSize(
@@ -1322,6 +1653,7 @@ export function createRowRenderContext(opts = {}) {
     highlightedRowKey: opts.highlightedRowKey || null,
     onLinkClick: typeof opts.onLinkClick === "function" ? opts.onLinkClick : null,
     onSelectionChange: typeof opts.onSelectionChange === "function" ? opts.onSelectionChange : null,
+    onCopyCode: typeof opts.onCopyCode === "function" ? opts.onCopyCode : null,
     attachRowClick: onRowClick
       ? (key, el) => el.on_click((_e, cx) => onRowClick(key, cx))
       : (_key, el) => el,

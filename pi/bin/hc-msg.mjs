@@ -62,6 +62,62 @@ function sanitizeId(raw) {
   return raw.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
+function isLocalHcTerminalId(ref) {
+  return typeof ref === "string" && ref.trim().length > 0 && !isDaemonSessionId(ref) && !ref.includes("/");
+}
+
+const BLOCKED_REPORT_PREFIX_RE =
+  /^\s*(?:(?:\[\s*)?(?:blocked|question|need[_\s-]*input|waiting[_\s-]*(?:for[_\s-]*)?input|clarification(?:[_\s-]*needed)?)(?:\s*\])?\s*(?:[:\-—]|$)|status\s*:\s*blocked\b)/i;
+const BLOCKED_REPORT_LINE_RE = /(?:^|\r?\n)\s*(?:\[\s*blocked\s*\]|blocked\s*:)/i;
+const TRAILING_QUESTION_RE = /\?\s*["'`)\]]*\s*$/;
+
+function isBlockedReportMessage(message) {
+  const clean = typeof message === "string" ? message.trim() : "";
+  if (!clean) return false;
+  return (
+    BLOCKED_REPORT_PREFIX_RE.test(clean) ||
+    BLOCKED_REPORT_LINE_RE.test(clean) ||
+    TRAILING_QUESTION_RE.test(clean)
+  );
+}
+
+async function notifyDaemonReportSent(state, senderId, payload) {
+  if (!state || !isDaemonSessionId(senderId)) return;
+  if (payload?.target && payload.target === senderId) return;
+  try {
+    await fetchJsonWithTimeout(
+      `${state.httpUrl}/sessions/${encodeURIComponent(senderId)}/report-sent`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${state.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      },
+      1500
+    );
+  } catch {
+    // Best-effort: never fail message delivery if daemon does not expose report-sent yet.
+  }
+}
+
+function labelLegacySenderReport(senderId, { target, text: msgText, ts }) {
+  if (!isLocalHcTerminalId(senderId)) return;
+  if (target && target === senderId) return;
+  try {
+    const blocked = isBlockedReportMessage(msgText) ? "1" : "0";
+    const stamp = Number.isFinite(ts) ? Math.floor(ts) : Date.now();
+    spawnSync(
+      "hc",
+      ["label", senderId, `hc.report_sent_ms=${stamp}`, `hc.report_blocked=${blocked}`],
+      { stdio: "ignore", windowsHide: true, timeout: 1500 }
+    );
+  } catch {
+    // Best-effort: never fail message delivery on label errors.
+  }
+}
+
 function resolveSenderName(senderId, daemonSessions) {
   if (!senderId) return null;
   if (isDaemonSessionId(senderId)) {
@@ -126,6 +182,9 @@ async function deliverToDaemonSession(state, sessionId, daemonSessions) {
   }
 
   if (res.ok && res.data?.ok) {
+    if (isLocalHcTerminalId(from)) {
+      labelLegacySenderReport(from, { target: sessionId, text, ts: Date.now() });
+    }
     const method = res.data.data?.method || deliverAs;
     const queued = Boolean(res.data.data?.queued);
     if (asJson) {
@@ -190,11 +249,25 @@ function tryDeliverInbox(endpoint, payload, timeoutMs = 2000) {
   });
 }
 
-function fallbackHcSend() {
+async function fallbackHcSend(state) {
   const hcArgs = ["send"];
   if (asJson) hcArgs.push("--json");
   hcArgs.push(target, text);
   const res = spawnSync("hc", hcArgs, { stdio: "inherit", windowsHide: true });
+  if (res.status === 0) {
+    const ts = Date.now();
+    if (isDaemonSessionId(from)) {
+      await notifyDaemonReportSent(state, from, {
+        target,
+        text,
+        via: "hc_send",
+        deliverAs,
+        ts,
+      });
+    } else if (isLocalHcTerminalId(from)) {
+      labelLegacySenderReport(from, { target, text, ts });
+    }
+  }
   process.exit(res.status ?? 1);
 }
 
@@ -228,18 +301,18 @@ if (!fs.existsSync(metaPath)) {
 }
 
 if (!fs.existsSync(metaPath)) {
-  fallbackHcSend();
+  await fallbackHcSend(daemonState);
 }
 
 let meta = null;
 try {
   meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
 } catch {
-  fallbackHcSend();
+  await fallbackHcSend(daemonState);
 }
 
 if (!meta?.endpoint) {
-  fallbackHcSend();
+  await fallbackHcSend(daemonState);
 }
 
 let fromName = null;
@@ -253,15 +326,27 @@ if (from) {
   }
 }
 
+const deliveredAt = Date.now();
 const ack = await tryDeliverInbox(meta.endpoint, {
   from,
   fromName,
   text,
   deliverAs,
-  ts: Date.now(),
+  ts: deliveredAt,
 });
 
 if (ack?.ok) {
+  if (isDaemonSessionId(from)) {
+    await notifyDaemonReportSent(daemonState, from, {
+      target: targetId,
+      text,
+      via: "report_sent",
+      deliverAs,
+      ts: deliveredAt,
+    });
+  } else if (isLocalHcTerminalId(from)) {
+    labelLegacySenderReport(from, { target: targetId, text, ts: deliveredAt });
+  }
   if (asJson) {
     console.log(JSON.stringify({ ok: true, via: "inbox", terminal: targetId, deliverAs }));
   } else {
@@ -279,4 +364,4 @@ if (ack?.reason === "ENOENT" || ack?.reason === "ECONNREFUSED") {
   }
 }
 
-fallbackHcSend();
+await fallbackHcSend(daemonState);

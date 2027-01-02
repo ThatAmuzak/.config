@@ -42,9 +42,16 @@ export function rowHeightSig(row) {
   if (row.kind === "md" || row.kind === "cot-line" || row.kind === "code-line" || row.kind === "tool-out") {
     return `${row.text?.length || 0}`;
   }
-  if (row.kind === "user") return `${row.item?.text?.length || 0}`;
+  if (row.kind === "user") {
+    const len = row.item?.text?.length || 0;
+    return row.mathSig ? `${len}:${row.mathSig}` : `${len}`;
+  }
+  if (row.kind === "math-block" || row.kind === "math-chip") {
+    return row.svgPath ? `${row.svgW}x${row.svgH}` : row.error ? "err" : `raw:${row.tex?.length || 0}`;
+  }
   if (row.kind === "tool-hdr") return `${row.expanded ? 1 : 0}:${row.summary?.length || 0}`;
   if (row.kind === "tool-diff") return `${row.diff?.text?.length || 0}`;
+  if (row.kind === "turn-summary") return `${row.durationMs || 0}:${row.ts || 0}`;
   if (row.kind === "notice" || row.kind === "error") return `${row.text?.length || 0}`;
   return "s";
 }

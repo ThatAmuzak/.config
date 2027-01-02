@@ -958,3 +958,168 @@ rl.on("line", (line) => {
     removeDirQuietly(dir);
   }
 });
+
+test("codex app-server adapter defers mid-turn steer user_message until after in-flight tools complete and before post-steer output", async () => {
+  const dir = makeTempDir("agent-daemon-codex-steer-order-");
+  const fakeCodexPath = path.join(dir, "fake-codex-order.mjs");
+
+  const fakeCode = `
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin });
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+let activeThreadId = "thr_order_1";
+let activeTurnId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "initialized") return;
+
+  const { id, method, params = {} } = msg;
+  if (method === "initialize") {
+    write({ jsonrpc: "2.0", id, result: { codexHome: ${JSON.stringify(dir)}, userAgent: "fake/1" } });
+    return;
+  }
+  if (method === "model/list") {
+    write({ jsonrpc: "2.0", id, result: { data: [], nextCursor: null } });
+    return;
+  }
+  if (method === "skills/list") {
+    write({ jsonrpc: "2.0", id, result: { data: [] } });
+    return;
+  }
+  if (method === "thread/start") {
+    write({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        cwd: params.cwd || ${JSON.stringify(dir)},
+        model: "gpt-6-luna",
+        reasoningEffort: "medium",
+        thread: { id: activeThreadId, cwd: params.cwd || ${JSON.stringify(dir)}, turns: [] },
+      },
+    });
+    return;
+  }
+  if (method === "turn/start") {
+    activeTurnId = "turn_order_1";
+    write({ jsonrpc: "2.0", id, result: { turn: { id: activeTurnId, status: "inProgress", items: [] } } });
+    write({
+      jsonrpc: "2.0",
+      method: "turn/started",
+      params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "inProgress", items: [] } },
+    });
+    write({
+      jsonrpc: "2.0",
+      method: "item/started",
+      params: {
+        threadId: activeThreadId,
+        turnId: activeTurnId,
+        item: { id: "cmd_pre_1", type: "commandExecution", command: "echo hi", cwd: ${JSON.stringify(dir)}, status: "inProgress" },
+      },
+    });
+    return;
+  }
+  if (method === "turn/steer") {
+    write({ jsonrpc: "2.0", id, result: { turnId: activeTurnId } });
+    // Even if a reasoning delta arrives before the tool finishes, steer must wait until cmd_pre_1 finishes.
+    setTimeout(() => {
+      write({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: {
+          threadId: activeThreadId,
+          turnId: activeTurnId,
+          item: { id: "cmd_pre_1", type: "commandExecution", command: "echo hi", aggregatedOutput: "hi", exitCode: 0, status: "completed" },
+        },
+      });
+    }, 25);
+    setTimeout(() => {
+      write({
+        jsonrpc: "2.0",
+        method: "item/reasoning/summaryTextDelta",
+        params: { threadId: activeThreadId, turnId: activeTurnId, itemId: "rs_post", summaryIndex: 0, delta: "Post-steer reasoning" },
+      });
+      write({
+        jsonrpc: "2.0",
+        method: "item/agentMessage/delta",
+        params: { threadId: activeThreadId, turnId: activeTurnId, itemId: "msg_post", delta: "Post-steer reply" },
+      });
+      write({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "completed", items: [] } },
+      });
+      activeTurnId = null;
+    }, 55);
+    return;
+  }
+  if (method === "thread/unsubscribe") {
+    write({ jsonrpc: "2.0", id, result: { status: "unsubscribed" } });
+    return;
+  }
+  write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown method: " + method } });
+});
+`;
+  fs.writeFileSync(fakeCodexPath, fakeCode, "utf8");
+
+  const events = [];
+  const adapter = new CodexAppServerAdapter({
+    id: "codex-order-1",
+    cwd: dir,
+    config: { daemonVersion: "0.1.0" },
+    options: { skipPermissions: true },
+    internal: { spawnCommand: process.execPath, spawnArgs: [fakeCodexPath] },
+    onEvent: (ev) => events.push(ev),
+    onFileEdited: () => {},
+  });
+
+  try {
+    await adapter.start();
+    await adapter.prompt("Run a tool");
+
+    const startDeadline = Date.now() + 3000;
+    while (Date.now() < startDeadline && !events.some((e) => e.type === "tool_start" && e.toolCallId === "cmd_pre_1")) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const steerRes = await adapter.steer("Pivot after tool");
+    assert.equal(steerRes.steered, true);
+    assert.equal(events.some((e) => e.type === "user_message" && e.delivery === "steer"), false);
+    const lastQueue = [...events].reverse().find((e) => e.type === "queue_update");
+    assert.deepEqual(lastQueue?.steering, ["Pivot after tool"]);
+
+    const doneDeadline = Date.now() + 3000;
+    while (Date.now() < doneDeadline && !events.some((e) => e.type === "turn_completed")) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const toolDoneIdx = events.findIndex((e) => e.type === "tool_done" && e.toolCallId === "cmd_pre_1");
+    const steerIdx = events.findIndex(
+      (e) => e.type === "user_message" && e.delivery === "steer" && e.text === "Pivot after tool"
+    );
+    const queueClearIdx = events.findIndex(
+      (e, i) => i > steerIdx && e.type === "queue_update" && e.steering.length === 0
+    );
+    const postThinkIdx = events.findIndex(
+      (e) => e.type === "thinking_delta" && e.delta.includes("Post-steer reasoning")
+    );
+    const postTextIdx = events.findIndex(
+      (e) => e.type === "text_delta" && e.delta.includes("Post-steer reply")
+    );
+
+    assert.ok(toolDoneIdx !== -1, "tool_done expected");
+    assert.ok(steerIdx !== -1, "flushed steer user_message expected");
+    assert.ok(queueClearIdx !== -1, "queue clear expected");
+    assert.ok(postThinkIdx !== -1 && postTextIdx !== -1, "post-steer reasoning/reply expected");
+    assert.ok(toolDoneIdx < steerIdx, "steer bubble must appear AFTER in-flight tool_done");
+    assert.ok(steerIdx < postThinkIdx, "steer bubble must appear BEFORE post-steer reasoning");
+    assert.ok(postThinkIdx < postTextIdx, "post-steer reasoning must precede reply");
+  } finally {
+    await adapter.close();
+    removeDirQuietly(dir);
+  }
+});

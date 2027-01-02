@@ -1,3 +1,8 @@
+import {
+  buildMathCacheKey,
+  parseMathSegments,
+} from "./math.js";
+
 export function normSlashes(p) {
   if (typeof p !== "string") return "";
   let s = p.trim().replace(/\\/g, "/");
@@ -93,6 +98,49 @@ export function formatDuration(ms) {
   const mins = Math.floor(sec / 60);
   const rem = Math.round(sec % 60);
   return `${mins}m ${rem}s`;
+}
+
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function ordinalDay(day) {
+  const mod100 = day % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${day}th`;
+  switch (day % 10) {
+    case 1: return `${day}st`;
+    case 2: return `${day}nd`;
+    case 3: return `${day}rd`;
+    default: return `${day}th`;
+  }
+}
+
+export function formatLocalTimestamp(ts, nowMs = Date.now()) {
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const d = new Date(ts);
+  if (!Number.isFinite(d.getTime())) return "";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const now = new Date(nowMs);
+  const sameDay =
+    Number.isFinite(now.getTime()) &&
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  return `${ordinalDay(d.getDate())} ${SHORT_MONTHS[d.getMonth()]}, ${hh}:${mm}`;
+}
+
+export function formatWorkedDuration(durationMs) {
+  if (!Number.isFinite(durationMs) || durationMs < 0) return "";
+  const totalSec = Math.floor(durationMs / 1000);
+  if (totalSec < 1) return "Worked for <1 second";
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const parts = [];
+  if (hours > 0) parts.push(`${hours} ${hours === 1 ? "hour" : "hours"}`);
+  if (minutes > 0) parts.push(`${minutes} ${minutes === 1 ? "minute" : "minutes"}`);
+  if (seconds > 0) parts.push(`${seconds} ${seconds === 1 ? "second" : "seconds"}`);
+  return `Worked for ${parts.join(", ")}`;
 }
 
 export function formatCost(costUsd, supported) {
@@ -317,6 +365,57 @@ function formatIsoReset(iso) {
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?Z$/i.exec(String(iso || "").trim());
   if (m) return `${m[1]} ${m[2]} UTC`;
   return String(iso || "").trim();
+}
+
+export function formatQuotaReset(iso, nowMs = Date.now()) {
+  if (!iso) return "";
+  const ts = Date.parse(String(iso));
+  if (!Number.isFinite(ts)) return formatIsoReset(iso);
+  const diffMs = ts - nowMs;
+  if (diffMs <= 0) return "resets soon";
+  const totalMins = Math.max(1, Math.round(diffMs / 60000));
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  let rel;
+  if (days > 0) {
+    rel = hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  } else if (hours > 0) {
+    rel = mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  } else {
+    rel = `${mins}m`;
+  }
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const now = new Date(nowMs);
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const clock = sameDay ? `${hh}:${mm}` : `${months[d.getMonth()]} ${d.getDate()} ${hh}:${mm}`;
+  return `resets in ${rel} (${clock})`;
+}
+
+export function computeQuotaPace(win, nowMs = Date.now()) {
+  if (!win || !win.resetsAt || !Number.isFinite(win.windowDurationMins) || win.windowDurationMins <= 0) {
+    return null;
+  }
+  const resetMs = Date.parse(String(win.resetsAt));
+  if (!Number.isFinite(resetMs)) return null;
+  const totalMs = win.windowDurationMins * 60000;
+  const remainingMs = resetMs - nowMs;
+  if (remainingMs <= 0 || remainingMs > totalMs * 1.05) return null;
+  const timeRemainingPct = Math.max(0, Math.min(100, (remainingMs / totalMs) * 100));
+  const remainingPct = Number.isFinite(win.remainingPercent)
+    ? Math.max(0, Math.min(100, win.remainingPercent))
+    : 100;
+  // Positive gap = remaining quota is below time remaining (burning ahead of even pace).
+  const gap = timeRemainingPct - remainingPct;
+  const state = gap > 5 ? "ahead" : gap < -5 ? "under" : "on";
+  const label = state === "ahead" ? "Ahead of pace" : state === "under" ? "Under pace" : "On pace";
+  return { timeRemainingPct, state, label };
 }
 
 export function formatUsageInt(n) {
@@ -1028,10 +1127,6 @@ export function extractMediaPaths(text, cwd = "", homeDir = "") {
   return out.slice(0, 6);
 }
 
-function extractNonImageMediaPaths(text, cwd = "", homeDir = "") {
-  return extractMediaPaths(text, cwd, homeDir).filter((p) => getMediaKind(p) !== "image");
-}
-
 function getMediaMetaEntry(mediaMeta, rawPath) {
   if (!mediaMeta || !rawPath) return undefined;
   const norm = normSlashes(rawPath);
@@ -1071,7 +1166,7 @@ export function collectUnresolvedMediaPaths(items, cwd = "", homeDir = "", media
     }
     if (item.role === "user") {
       if (item.text) {
-        for (const p of extractNonImageMediaPaths(item.text, cwd, homeDir)) enqueue(p);
+        for (const p of extractMediaPaths(item.text, cwd, homeDir)) enqueue(p);
       }
     } else if (item.role === "assistant") {
       const blocks = Array.isArray(item.blocks) && item.blocks.length > 0
@@ -1085,7 +1180,7 @@ export function collectUnresolvedMediaPaths(items, cwd = "", homeDir = "", media
         } else if (block?.type === "text" && block.text) {
           for (const seg of parseMarkdownSegments(block.text)) {
             if (seg.type === "md") {
-              for (const p of extractNonImageMediaPaths(seg.text, cwd, homeDir)) enqueue(p);
+              for (const p of extractMediaPaths(seg.text, cwd, homeDir)) enqueue(p);
             }
           }
         }
@@ -1152,6 +1247,12 @@ export function collectCandidateFilePaths(items, cwd = "", homeDir = "", fileExi
     if (item.role === "user") {
       const skill = parseSkillBlock(item.text);
       if (skill?.body) scanMarkdown(skill.body);
+      const userProse = skill ? skill.userMessage : item.text;
+      if (userProse) {
+        for (const seg of parseMathSegments(userProse, { extractComplexChips: false })) {
+          if (seg.type === "md") scanMarkdown(seg.text);
+        }
+      }
       continue;
     }
     if (item.role !== "assistant") continue;
@@ -1386,22 +1487,177 @@ function collectVerifiedMediaEntries(structuredList, candidatePaths, mediaMeta) 
   return out;
 }
 
+function resolveMathDisplayMetrics(tex, display, ctx) {
+  const color = ctx.mathColor || "#c0caf5";
+  const fontSize = ctx.mathFontSize || ctx.fontSize || 13.5;
+  const cacheKey = buildMathCacheKey(tex, display, color, fontSize);
+  const entry = ctx.mathCache instanceof Map ? ctx.mathCache.get(cacheKey) : undefined;
+  const maxW = display
+    ? Math.max(160, (ctx.contentW || 640) - 52)
+    : Math.max(140, (ctx.contentW || 640) - 56);
+  if (entry && entry.path && !entry.error && entry.width > 0 && entry.height > 0) {
+    const scale = Math.min(1, maxW / entry.width);
+    const svgW = Math.max(8, Math.round(entry.width * scale));
+    const svgH = Math.max(8, Math.round(entry.height * scale));
+    return {
+      cacheKey,
+      svgPath: entry.path,
+      svgW,
+      svgH,
+      error: null,
+      height: display ? Math.max(36, svgH + 26) : Math.max(26, svgH + 14),
+    };
+  }
+  const error = entry?.error ? String(entry.error) : null;
+  const lines = estimateWrappedLines(tex, Math.max(20, (ctx.monoChars || 60) - 6));
+  const fallbackH = lines * Math.ceil((ctx.monoSize || 12) * 1.42) + (display ? 24 : 14);
+  return {
+    cacheKey,
+    svgPath: null,
+    svgW: 0,
+    svgH: 0,
+    error,
+    height: Math.max(display ? 34 : 24, fallbackH),
+  };
+}
+
+export function collectUnresolvedMathItems(items, opts = {}) {
+  const color = opts.color || "#c0caf5";
+  const fontSize = Number.isFinite(opts.fontSize) ? opts.fontSize : 13.5;
+  const mathCache = opts.mathCache instanceof Map ? opts.mathCache : null;
+  const seen = new Set();
+  const out = [];
+
+  const enqueue = (tex, display) => {
+    const trimmed = String(tex || "").trim();
+    if (!trimmed) return;
+    const key = buildMathCacheKey(trimmed, display, color, fontSize);
+    if (seen.has(key)) return;
+    if (mathCache && mathCache.has(key)) return;
+    seen.add(key);
+    out.push({ key, tex: trimmed, display: Boolean(display), color, fontSize });
+  };
+
+  const scanText = (text) => {
+    if (!text) return;
+    for (const seg of parseMathSegments(text)) {
+      if (seg.type === "math-block") enqueue(seg.tex, true);
+      else if (seg.type === "math-chip") enqueue(seg.tex, false);
+    }
+  };
+
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item) continue;
+    if (item.role === "user") {
+      const skill = parseSkillBlock(item.text);
+      if (skill) {
+        if (skill.userMessage) scanText(skill.userMessage);
+      } else if (item.text) {
+        scanText(item.text);
+      }
+    } else if (item.role === "assistant") {
+      const blocks = Array.isArray(item.blocks) && item.blocks.length > 0
+        ? item.blocks
+        : item.text
+          ? [{ type: "text", text: item.text }]
+          : [];
+      for (const block of blocks) {
+        if (!block || block.type !== "text" || !block.text) continue;
+        if ((item.done || !opts.sessionStreaming) && parseAgyUsageOutput(block.text)) continue;
+        scanText(block.text);
+      }
+    }
+  }
+  return out;
+}
+
+const HC_TAG_RE = /^\s*<hc\b([^>]*)>([\s\S]*?)<\/hc>\s*$/i;
+
+export function parseHcMessage(text) {
+  const raw = String(text || "");
+  const m = raw.match(HC_TAG_RE);
+  if (!m) return null;
+  const attrs = m[1] || "";
+  const body = (m[2] || "").trim();
+  const fromMatch = attrs.match(/\bfrom\s*=\s*"([^"]+)"/i) || attrs.match(/\bfrom\s*=\s*'([^']+)'/i);
+  const fromRaw = fromMatch ? fromMatch[1].trim() : "";
+  const parts = fromRaw ? fromRaw.split(/\s+/).filter(Boolean) : [];
+  const id = parts[0] || "";
+  const name = parts.length > 1 ? parts.slice(1).join(" ") : id;
+  return { from: fromRaw, id, name, body };
+}
+
 function pushUserBubbleAndMedia(rows, item, displayText, ctx) {
+  const hcSender = parseHcMessage(displayText);
+  const effectiveText = hcSender ? hcSender.body : displayText;
   const mediaEntries = collectVerifiedMediaEntries(
     item.media,
-    displayText ? extractNonImageMediaPaths(displayText, ctx.cwd, ctx.homeDir) : [],
+    effectiveText ? extractMediaPaths(effectiveText, ctx.cwd, ctx.homeDir) : [],
     ctx.mediaMeta
   );
-  if (displayText.trim() || mediaEntries.length === 0) {
-    const lines = estimateWrappedLines(displayText, ctx.proseChars);
-    const height = Math.max(
-      40,
-      22 + lines * Math.ceil(ctx.fontSize * 1.45) + (item.delivery && item.delivery !== "prompt" ? 16 : 0)
-    );
+  if (effectiveText.trim() || mediaEntries.length === 0) {
+    const rawSegs = parseMathSegments(effectiveText);
+    const bubbleContentW = Math.max(180, ctx.contentW - 28);
+    const bubbleCtx = { ...ctx, contentW: bubbleContentW };
+    const segments = [];
+    let bodyH = 0;
+    const mathSigParts = [];
+    for (let si = 0; si < rawSegs.length; si++) {
+      const seg = rawSegs[si];
+      if (seg.type === "md") {
+        const mdText = linkifyLocalFileMarkdown(seg.text, ctx.fileExistsCache, {
+          cwd: ctx.cwd,
+          homeDir: ctx.homeDir,
+        });
+        const segH = estimateMarkdownHeight(mdText, bubbleContentW, ctx.fontSize);
+        segments.push({ type: "md", text: mdText, height: segH });
+        bodyH += segH;
+      } else if (seg.type === "code") {
+        const codeKey = `ucode:${item.id}:${si}`;
+        const codeLines = String(seg.code || "").split("\n");
+        const displayLines = codeLines.slice(0, 120);
+        const segH = 26 + displayLines.length * Math.ceil(ctx.monoSize * 1.45) + 14;
+        segments.push({
+          type: "code",
+          codeKey,
+          lang: seg.lang || "text",
+          code: seg.code || "",
+          bodyText: displayLines.map(untab).join("\n"),
+          truncated: codeLines.length > 120 ? codeLines.length - 120 : 0,
+          copied: ctx.copiedKey === codeKey,
+          height: segH,
+        });
+        bodyH += segH;
+      } else if (seg.type === "math-block" || seg.type === "math-chip") {
+        const display = seg.type === "math-block";
+        const m = resolveMathDisplayMetrics(seg.tex, display, bubbleCtx);
+        mathSigParts.push(m.svgPath ? `${m.svgW}x${m.svgH}` : m.error ? "e" : "r");
+        segments.push({
+          type: seg.type,
+          tex: seg.tex,
+          display,
+          cacheKey: m.cacheKey,
+          svgPath: m.svgPath,
+          svgW: m.svgW,
+          svgH: m.svgH,
+          error: m.error,
+          height: m.height,
+        });
+        bodyH += m.height;
+      }
+    }
+    const gapH = Math.max(0, segments.length - 1) * 6;
+    const hasHeader = Boolean(hcSender || (item.delivery && item.delivery !== "prompt") || formatLocalTimestamp(item.ts));
+    const badgeH = hasHeader ? 20 : 0;
+    const height = Math.max(40, 22 + badgeH + bodyH + gapH);
     rows.push({
       key: `user:${item.id}`,
       kind: "user",
-      item: displayText === item.text ? item : { ...item, text: displayText },
+      item: effectiveText === item.text ? item : { ...item, text: effectiveText },
+      hcSender,
+      ts: item.ts ?? 0,
+      segments,
+      mathSig: mathSigParts.join(","),
       height: height + 8,
     });
   }
@@ -1468,7 +1724,9 @@ function appendAssistantRows(rows, item, ctx) {
         ...(item.thinking ? [{ type: "thinking", text: item.thinking }] : []),
         ...(item.text ? [{ type: "text", text: item.text }] : []),
       ];
-  const emittedMediaKeys = new Set();
+  const emittedMediaKeys = new Set(ctx.turnToolMediaKeys || []);
+  const itemTs = Number.isFinite(item.ts) && item.ts > 0 ? item.ts : 0;
+  let emittedAsstBodyTs = false;
 
   for (let bi = 0; bi < blocks.length; bi++) {
     const block = blocks[bi];
@@ -1502,6 +1760,7 @@ function appendAssistantRows(rows, item, ctx) {
         collapsed: isCollapsed,
         streaming: Boolean(ctx.sessionStreaming && !item.done && bi === blocks.length - 1),
         preview,
+        ts: itemTs,
         height: 24,
       });
       if (!isCollapsed) {
@@ -1535,7 +1794,7 @@ function appendAssistantRows(rows, item, ctx) {
         });
         continue;
       }
-      const segs = parseMarkdownSegments(block.text);
+      const segs = parseMathSegments(block.text);
       const mdCombined = segs.filter((s) => s.type === "md").map((s) => s.text).join("\n");
       for (let si = 0; si < segs.length; si++) {
         const seg = segs[si];
@@ -1544,11 +1803,32 @@ function appendAssistantRows(rows, item, ctx) {
             cwd: ctx.cwd,
             homeDir: ctx.homeDir,
           });
+          const rowTs = !emittedAsstBodyTs && itemTs > 0 ? itemTs : 0;
+          if (rowTs > 0) emittedAsstBodyTs = true;
           rows.push({
             key: `md:${item.id}:${bi}:${si}`,
             kind: "md",
             text: mdText,
-            height: estimateMarkdownHeight(mdText, ctx.contentW, ctx.fontSize),
+            ...(rowTs > 0 ? { ts: rowTs } : {}),
+            height: estimateMarkdownHeight(mdText, rowTs > 0 ? Math.max(120, ctx.contentW - 56) : ctx.contentW, ctx.fontSize),
+          });
+        } else if (seg.type === "math-block" || seg.type === "math-chip") {
+          const display = seg.type === "math-block";
+          const m = resolveMathDisplayMetrics(seg.tex, display, ctx);
+          const rowTs = !emittedAsstBodyTs && itemTs > 0 ? itemTs : 0;
+          if (rowTs > 0) emittedAsstBodyTs = true;
+          rows.push({
+            key: `${display ? "math" : "mchip"}:${item.id}:${bi}:${si}`,
+            kind: seg.type,
+            tex: seg.tex,
+            display,
+            cacheKey: m.cacheKey,
+            svgPath: m.svgPath,
+            svgW: m.svgW,
+            svgH: m.svgH,
+            error: m.error,
+            ...(rowTs > 0 ? { ts: rowTs } : {}),
+            height: m.height,
           });
         } else if (seg.type === "code") {
           const codeKey = `code:${item.id}:${bi}:${si}`;
@@ -1586,7 +1866,7 @@ function appendAssistantRows(rows, item, ctx) {
           }
         }
       }
-      const mdMediaPaths = item.done && mdCombined ? extractNonImageMediaPaths(mdCombined, ctx.cwd, ctx.homeDir) : [];
+      const mdMediaPaths = item.done && mdCombined ? extractMediaPaths(mdCombined, ctx.cwd, ctx.homeDir) : [];
       const mdMediaEntries = collectVerifiedMediaEntries([], mdMediaPaths, ctx.mediaMeta);
       for (let mi = 0; mi < mdMediaEntries.length; mi++) {
         const entry = mdMediaEntries[mi];
@@ -1672,6 +1952,7 @@ function appendToolRows(rows, item, ctx) {
     summary,
     status: item.status || "running",
     durationText: durationMs !== null ? formatDuration(durationMs) : "",
+    ts: item.ts ?? 0,
     exitCode: item.exitCode,
     expanded: isExpanded,
     hasBody,
@@ -1768,7 +2049,7 @@ function appendToolRows(rows, item, ctx) {
   rows.push({ key: `tool-gap:${toolId}`, kind: "spacer", height: 6 });
 }
 
-function computeItemCacheKey(item, ctx, layoutKey, fileExistsVersion, mediaVersion) {
+function computeItemCacheKey(item, ctx, layoutKey, fileExistsVersion, mediaVersion, mathVersion, turnMediaSig = "") {
   if (!Number.isInteger(item._rev)) return null;
   if (item.role === "tool") {
     // Running tools tick duration dynamically and stay uncached until done/error.
@@ -1794,11 +2075,13 @@ function computeItemCacheKey(item, ctx, layoutKey, fileExistsVersion, mediaVersi
     const copiedHere =
       ctx.copiedKey && ctx.copiedKey.startsWith(`code:${item.id}:`) ? ctx.copiedKey : "";
     const streamingHere = !item.done && ctx.sessionStreaming ? 1 : 0;
-    return `a|${item._rev}|${layoutKey}|${cotMask}|${copiedHere}|${streamingHere}|${fileExistsVersion}|${mediaVersion}`;
+    return `a|${item._rev}|${layoutKey}|${cotMask}|${copiedHere}|${streamingHere}|${fileExistsVersion}|${mediaVersion}|${mathVersion}|${turnMediaSig}`;
   }
   if (item.role === "user") {
     const skillExpanded = ctx.expandedSkills.has(`${item.id}`) ? 1 : 0;
-    return `u|${item._rev}|${layoutKey}|${skillExpanded}|${skillExpanded ? fileExistsVersion : 0}|${mediaVersion}`;
+    const copiedHere =
+      ctx.copiedKey && ctx.copiedKey.startsWith(`ucode:${item.id}:`) ? ctx.copiedKey : "";
+    return `u|${item._rev}|${layoutKey}|${skillExpanded}|${copiedHere}|${fileExistsVersion}|${mediaVersion}|${mathVersion}`;
   }
   return `o|${item._rev}|${layoutKey}`;
 }
@@ -1808,6 +2091,8 @@ export function buildFlatRows(items, opts = {}) {
   const fontSize = opts.fontSize ?? 13;
   const monoSize = opts.monoSize ?? 12;
   const contentW = Math.max(260, widthPx - 38);
+  const mathColor = opts.mathColor || "#c0caf5";
+  const mathFontSize = Number.isFinite(opts.mathFontSize) ? opts.mathFontSize : fontSize;
   const ctx = {
     cwd: opts.cwd ?? "",
     homeDir: opts.homeDir ?? "",
@@ -1824,6 +2109,9 @@ export function buildFlatRows(items, opts = {}) {
     copiedKey: opts.copiedKey ?? null,
     mediaMeta: opts.mediaMeta ?? null,
     fileExistsCache: opts.fileExistsCache ?? null,
+    mathCache: opts.mathCache ?? null,
+    mathColor,
+    mathFontSize,
     sessionStreaming: Boolean(opts.sessionStreaming),
     now: opts.now ?? Date.now(),
   };
@@ -1839,28 +2127,67 @@ export function buildFlatRows(items, opts = {}) {
     : ctx.mediaMeta instanceof Map
       ? ctx.mediaMeta.size
       : 0;
+  const mathVersion = Number.isInteger(opts.mathVersion)
+    ? opts.mathVersion
+    : ctx.mathCache instanceof Map
+      ? ctx.mathCache.size
+      : 0;
   const layoutKey = rowCache
-    ? `${contentW}:${fontSize}:${monoSize}:${ctx.cwd}:${ctx.homeDir}`
+    ? `${contentW}:${fontSize}:${monoSize}:${mathColor}:${mathFontSize}:${ctx.cwd}:${ctx.homeDir}`
     : "";
+
+  const turnToolMediaKeys = new Set();
+  ctx.turnToolMediaKeys = turnToolMediaKeys;
+  const recordToolMediaKeys = (list) => {
+    for (let j = 0; j < list.length; j++) {
+      const r = list[j];
+      if (r?.kind === "media-card") {
+        const dk = String(r.filePath || r.previewPath || "").toLowerCase();
+        if (dk) turnToolMediaKeys.add(dk);
+      }
+    }
+  };
 
   const rows = [];
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     if (!item) continue;
+    if (item.role === "user" || item.role === "turn_summary") {
+      turnToolMediaKeys.clear();
+    }
 
     if (rowCache) {
-      const cacheKey = computeItemCacheKey(item, ctx, layoutKey, fileExistsVersion, mediaVersion);
+      const turnMediaSig =
+        item.role === "assistant" && turnToolMediaKeys.size > 0
+          ? [...turnToolMediaKeys].sort().join("|")
+          : "";
+      const cacheKey = computeItemCacheKey(
+        item, ctx, layoutKey, fileExistsVersion, mediaVersion, mathVersion, turnMediaSig
+      );
       if (cacheKey !== null) {
         const cached = rowCache.get(item);
         if (cached && cached.cacheKey === cacheKey) {
+          if (item.role === "tool") recordToolMediaKeys(cached.rows);
           for (let j = 0; j < cached.rows.length; j++) rows.push(cached.rows[j]);
           continue;
         }
         const itemRows = [];
         if (item.role === "user") appendUserRows(itemRows, item, ctx);
         else if (item.role === "assistant") appendAssistantRows(itemRows, item, ctx);
-        else if (item.role === "tool") appendToolRows(itemRows, item, ctx);
-        else if (item.role === "notice") {
+        else if (item.role === "tool") {
+          appendToolRows(itemRows, item, ctx);
+          recordToolMediaKeys(itemRows);
+        } else if (item.role === "turn_summary") {
+          const durationMs = Number.isFinite(item.durationMs) ? item.durationMs : 0;
+          itemRows.push({
+            key: `turn-summary:${item.id}`,
+            kind: "turn-summary",
+            durationMs,
+            text: formatWorkedDuration(durationMs),
+            ts: item.ts ?? 0,
+            height: 28,
+          });
+        } else if (item.role === "notice") {
           itemRows.push({
             key: `notice:${item.id}`,
             kind: "notice",
@@ -1887,7 +2214,25 @@ export function buildFlatRows(items, opts = {}) {
     } else if (item.role === "assistant") {
       appendAssistantRows(rows, item, ctx);
     } else if (item.role === "tool") {
+      const startLen = rows.length;
       appendToolRows(rows, item, ctx);
+      for (let j = startLen; j < rows.length; j++) {
+        const r = rows[j];
+        if (r?.kind === "media-card") {
+          const dk = String(r.filePath || r.previewPath || "").toLowerCase();
+          if (dk) turnToolMediaKeys.add(dk);
+        }
+      }
+    } else if (item.role === "turn_summary") {
+      const durationMs = Number.isFinite(item.durationMs) ? item.durationMs : 0;
+      rows.push({
+        key: `turn-summary:${item.id}`,
+        kind: "turn-summary",
+        durationMs,
+        text: formatWorkedDuration(durationMs),
+        ts: item.ts ?? 0,
+        height: 28,
+      });
     } else if (item.role === "notice") {
       rows.push({
         key: `notice:${item.id}`,

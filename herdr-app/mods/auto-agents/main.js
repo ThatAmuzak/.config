@@ -14,6 +14,15 @@ import {
   terminals,
   window,
 } from "herdr";
+import {
+  AUTO_CLOSE_QUIET_MS,
+  computeQuietWakeDelayMs,
+  createAutoCloseTracker,
+  evaluateDaemonSubagentAutoClose,
+  evaluateLegacySubagentAutoClose,
+  pruneAutoCloseTracker,
+} from "./completion-policy.js";
+import { planRemoteCloseActions } from "./remote-close.js";
 
 const MAX_PANES_PER_TAB = 4;
 const IDLE_CAP = 10;
@@ -261,9 +270,12 @@ export default class AutoAgents extends View {
     this.remoteSurfaceFailures = new Map();
     this.lastDaemonSubagentsJson = "";
     this.lastActiveFocusKey = "";
+    this.autoCloseTracker = createAutoCloseTracker();
 
     this.busy = false;
     this.timer = null;
+    this.quietRetryTimer = null;
+    this.quietRetryAt = 0;
 
     if (checking()) return;
 
@@ -286,6 +298,13 @@ export default class AutoAgents extends View {
       // Ignore already-cancelled timer.
     }
     this.timer = null;
+    try {
+      this.quietRetryTimer?.cancel?.();
+    } catch {
+      // Ignore already-cancelled timer.
+    }
+    this.quietRetryTimer = null;
+    this.quietRetryAt = 0;
   }
 
   schedule(cx, delayMs = 100) {
@@ -293,6 +312,32 @@ export default class AutoAgents extends View {
     cx.timer.after(delayMs, (tcx) => {
       void this.reconcile(tcx);
     });
+  }
+
+  scheduleQuietWake(cx, earliestRemainingMs, now) {
+    if (checking() || !cx?.timer?.after) return;
+    const delayMs = computeQuietWakeDelayMs(earliestRemainingMs, TICK_MS);
+    if (delayMs === null) return;
+    const targetAt = now + delayMs;
+    if (this.quietRetryTimer && this.quietRetryAt > now && this.quietRetryAt <= targetAt + 25) {
+      return;
+    }
+    try {
+      this.quietRetryTimer?.cancel?.();
+    } catch {
+      // Ignore already-cancelled timer.
+    }
+    this.quietRetryAt = targetAt;
+    try {
+      this.quietRetryTimer = cx.timer.after(delayMs, (tcx) => {
+        this.quietRetryTimer = null;
+        this.quietRetryAt = 0;
+        void this.reconcile(tcx);
+      });
+    } catch {
+      this.quietRetryTimer = null;
+      this.quietRetryAt = 0;
+    }
   }
 
   async getDaemonState(forceRefresh = false) {
@@ -479,6 +524,7 @@ export default class AutoAgents extends View {
     for (const addr of this.parking) {
       if (!world.paneByTerm.has(addr) || !liveAddrs.has(addr)) this.parking.delete(addr);
     }
+    pruneAutoCloseTracker(this.autoCloseTracker, null, liveAddrs);
 
     for (const t of managed) {
       if (t.state !== "live") {
@@ -550,18 +596,27 @@ export default class AutoAgents extends View {
       }
     }
 
+    let earliestRemainingMs = Infinity;
     for (const t of managed) {
-      if (t.state !== "live" || (t.status !== "done" && t.status !== "idle")) continue;
-      if (!hasBeenActive(t, this.seenWorking) || this.parking.has(t.address)) continue;
+      const decision = evaluateLegacySubagentAutoClose(t, this.autoCloseTracker, now, {
+        quietMs: AUTO_CLOSE_QUIET_MS,
+        hasBeenActive: hasBeenActive(t, this.seenWorking),
+      });
+      if (this.parking.has(t.address)) continue;
       const pane = world.paneByTerm.get(t.address);
       if (!pane) continue;
       const tab = world.tabById.get(pane.tab);
       if (!tab || !isAgentsTab(tab)) continue;
+      if (decision.action === "wait_quiet" && typeof decision.remainingMs === "number") {
+        earliestRemainingMs = Math.min(earliestRemainingMs, decision.remainingMs);
+        continue;
+      }
+      if (decision.action !== "close") continue;
       this.parking.add(t.address);
       run("terminal.park", { terminal: t.address });
     }
 
-    return managed.filter(
+    const idleLegacy = managed.filter(
       (t) =>
         t.state === "live" &&
         (t.status === "done" || t.status === "idle") &&
@@ -569,6 +624,7 @@ export default class AutoAgents extends View {
         !this.removing.has(t.address) &&
         (!world.paneByTerm.has(t.address) || this.parking.has(t.address))
     );
+    return { idleLegacy, earliestRemainingMs };
   }
 
   enforceIdleCap(idleLegacy, idleDaemon, daemonState) {
@@ -724,7 +780,8 @@ export default class AutoAgents extends View {
         tabOccupancy.set(info.tabId, (tabOccupancy.get(info.tabId) ?? 0) + 1);
       }
 
-      const idleLegacy = await this.reconcileLegacySubagents(world, tabOccupancy, now);
+      const legacyRes = await this.reconcileLegacySubagents(world, tabOccupancy, now);
+      const idleLegacy = legacyRes.idleLegacy;
 
       // Back off daemon HTTP polling when the window is hidden and no subagents are active.
       const windowVisible = window()?.visible !== false;
@@ -734,18 +791,25 @@ export default class AutoAgents extends View {
 
       let daemonState = null;
       let idleDaemon = [];
+      let earliestRemainingMs = legacyRes.earliestRemainingMs;
       if (shouldPollDaemon) {
         this.lastDaemonPollAt = now;
         daemonState = await this.getDaemonState(false);
         if (daemonState) {
-          idleDaemon = await this.reconcileDaemonSubagents({
+          const daemonRes = await this.reconcileDaemonSubagents({
             daemonState,
             world,
             tabOccupancy,
             tabPaneList,
             now,
           });
+          idleDaemon = daemonRes.idleDaemon;
+          earliestRemainingMs = Math.min(earliestRemainingMs, daemonRes.earliestRemainingMs);
         }
+      }
+
+      if (Number.isFinite(earliestRemainingMs)) {
+        this.scheduleQuietWake(_cx, earliestRemainingMs, now);
       }
 
       this.enforceIdleCap(idleLegacy, idleDaemon, daemonState);
@@ -762,10 +826,10 @@ export default class AutoAgents extends View {
     let fetched = await fetchDaemonSessions(daemonState);
     if (!fetched.ok) {
       const refreshedState = await this.getDaemonState(true);
-      if (!refreshedState) return [];
+      if (!refreshedState) return { idleDaemon: [], earliestRemainingMs: Infinity };
       daemonState = refreshedState;
       fetched = await fetchDaemonSessions(daemonState);
-      if (!fetched.ok) return [];
+      if (!fetched.ok) return { idleDaemon: [], earliestRemainingMs: Infinity };
     }
     const allSessions = fetched.sessions;
     const daemonById = new Map(allSessions.map((s) => [s.id, s]));
@@ -779,6 +843,7 @@ export default class AutoAgents extends View {
     for (const sid of this.daemonIdleSince.keys()) if (!liveIds.has(sid)) this.daemonIdleSince.delete(sid);
     for (const sid of this.daemonParking) if (!liveIds.has(sid)) this.daemonParking.delete(sid);
     for (const sid of this.daemonRemoving) if (!liveIds.has(sid)) this.daemonRemoving.delete(sid);
+    pruneAutoCloseTracker(this.autoCloseTracker, liveIds, null);
 
     const metaUpdates = [];
     for (const s of subagents) {
@@ -994,30 +1059,34 @@ export default class AutoAgents extends View {
       }
     }
 
+    let earliestRemainingMs = Infinity;
     for (const s of subagents) {
-      if (
-        s.status !== "idle" ||
-        !daemonHasBeenActive(s, this.daemonSeenWorking) ||
-        this.daemonParking.has(s.id) ||
-        keepOpen[s.id]
-      ) {
-        continue;
-      }
+      const decision = evaluateDaemonSubagentAutoClose(s, this.autoCloseTracker, now, {
+        quietMs: AUTO_CLOSE_QUIET_MS,
+        keepOpen: Boolean(keepOpen[s.id]),
+      });
+      if (this.daemonParking.has(s.id)) continue;
       const mapped = this.daemonPaneBySession.get(s.id);
       if (!mapped) continue;
       const tab = world.tabById.get(mapped.tabId);
       if (tab && !isAgentsTab(tab)) continue;
+      if (decision.action === "wait_quiet" && typeof decision.remainingMs === "number") {
+        earliestRemainingMs = Math.min(earliestRemainingMs, decision.remainingMs);
+        continue;
+      }
+      if (decision.action !== "close") continue;
       this.daemonParking.add(s.id);
       run("pane.close", { pane: mapped.paneId });
     }
 
-    return subagents.filter(
+    const idleDaemon = subagents.filter(
       (s) =>
         s.status === "idle" &&
         daemonHasBeenActive(s, this.daemonSeenWorking) &&
         !this.daemonRemoving.has(s.id) &&
         (!this.daemonPaneBySession.has(s.id) || this.daemonParking.has(s.id))
     );
+    return { idleDaemon, earliestRemainingMs };
   }
 
   async reconcileRemoteDaemonSessions({ daemonState, allSessions, daemonById, world, now, pollStartedAt = now }) {
@@ -1038,12 +1107,13 @@ export default class AutoAgents extends View {
     let flipsChanged = false;
 
     const closedPaneIds = new Set();
+    const deadPaneIds = [];
     const parkedTermsToKill = [];
 
     const closeDeadKelpiePane = (paneId, sid) => {
       if (paneId && world.livePaneIds.has(paneId) && !closedPaneIds.has(paneId)) {
         closedPaneIds.add(paneId);
-        run("pane.close", { pane: paneId });
+        deadPaneIds.push(paneId);
       }
       if (sid) {
         this.daemonPaneBySession.delete(sid);
@@ -1112,6 +1182,12 @@ export default class AutoAgents extends View {
       const updatedAt = Math.max(Number(meta?.updatedAt) || 0, Number(sess?.updatedAt) || 0);
       if (updatedAt > orphanGraceCutoff) continue;
       closeDeadKelpiePane(paneId, sid);
+    }
+
+    if (deadPaneIds.length > 0) {
+      for (const action of planRemoteCloseActions(world, deadPaneIds)) {
+        run(action.cmd, action.args);
+      }
     }
 
     if (sessionsChanged) setShared(SHARED_SESSIONS_KEY, sessionsMap);

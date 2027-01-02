@@ -73,6 +73,7 @@ herdr-app/shared.json
 herdr-app/installed.json
 herdr-app/AGENTS.md
 herdr-app/*.d.ts
+herdr-app/agent-daemon/node_modules/
 
 # Untouched default-packaged herdr-app mods
 herdr-app/mods/agents/

@@ -1,5 +1,8 @@
+import fs from "node:fs";
+import path from "node:path";
 import { readClipboardAttachments } from "../clipboard.mjs";
 import { emitFileEvent } from "../file-events.mjs";
+import { renderMathBatch } from "../mathjax.mjs";
 import { resolveLocalMediaFile } from "../media.mjs";
 import { formatError } from "../protocol.mjs";
 import { sanitizeSessionOptions } from "../registry.mjs";
@@ -10,6 +13,101 @@ import {
   resolveModelsPayload,
   statLocalFiles,
 } from "./discovery-helpers.mjs";
+import {
+  isRealPathAllowedInSession,
+  isRealPathInside,
+  normalizeForPathCompare,
+  resolveFileCandidatePath,
+} from "./file-http.mjs";
+
+function isAbsoluteOrFileUrlOrHome(p) {
+  return (
+    path.isAbsolute(p) ||
+    /^file:\/\/\/?/i.test(p) ||
+    p === "~" ||
+    p.startsWith("~/") ||
+    p.startsWith("~\\")
+  );
+}
+
+function resolveScopedBaseCwd(rawCwd, scopeEntries) {
+  if (typeof rawCwd !== "string" || !rawCwd.trim()) return "";
+  let realCwdCandidate;
+  try {
+    realCwdCandidate = fs.realpathSync(path.resolve(rawCwd.trim()));
+  } catch {
+    return "";
+  }
+  const normCandidate = normalizeForPathCompare(realCwdCandidate);
+  for (const entry of scopeEntries) {
+    if (!entry?.cwd) continue;
+    let realEntryCwd;
+    try {
+      realEntryCwd = fs.realpathSync(entry.cwd);
+    } catch {
+      realEntryCwd = path.resolve(entry.cwd);
+    }
+    if (
+      normalizeForPathCompare(realEntryCwd) === normCandidate ||
+      isRealPathInside(realCwdCandidate, realEntryCwd)
+    ) {
+      return realCwdCandidate;
+    }
+  }
+  return "";
+}
+
+function resolveScopedMediaFile({ rawPath, baseCwd, scopeEntries, cacheDir, appHome }) {
+  const trimmed = rawPath.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return null;
+  if (!baseCwd && !isAbsoluteOrFileUrlOrHome(trimmed)) return null;
+
+  const absCandidate = resolveFileCandidatePath(trimmed, baseCwd);
+  if (!absCandidate) return null;
+
+  let realTarget;
+  try {
+    realTarget = fs.realpathSync(absCandidate);
+  } catch {
+    return null;
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(realTarget);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+
+  let allowed = false;
+  if (cacheDir) {
+    try {
+      const realCacheDir = fs.realpathSync(cacheDir);
+      if (isRealPathInside(realTarget, realCacheDir)) {
+        allowed = true;
+      }
+    } catch {
+      // Ignore missing cacheDir.
+    }
+  }
+  if (!allowed) {
+    for (const entry of scopeEntries) {
+      if (isRealPathAllowedInSession(realTarget, entry, { includeTextMedia: true })) {
+        allowed = true;
+        break;
+      }
+    }
+  }
+  if (!allowed) return null;
+
+  return resolveLocalMediaFile({
+    filePath: realTarget,
+    cwd: baseCwd,
+    cacheDir,
+    appHome,
+  });
+}
 
 const SESSION_ACTIONS = new Set([
   "prompt",
@@ -27,6 +125,7 @@ const SESSION_ACTIONS = new Set([
   "get_commands",
   "get_state",
   "get_stats",
+  "get_usage",
   "respond_request",
   "switch_session",
   "new_session",
@@ -335,22 +434,65 @@ export function createWsMessageHandler({ config, registry, isWsAuthStillValid, c
         }
 
         case "resolve_media": {
-          if (ws.authScope !== "desktop") {
-            reply({ ok: false, error: "Forbidden for mobile token" });
-            return;
-          }
           const rawPaths = Array.isArray(msg.paths) ? msg.paths.slice(0, 64) : [];
           const cwd = typeof msg.cwd === "string" ? msg.cwd : "";
+          const isMobile = ws.authScope !== "desktop";
+          let scopeEntries = null;
+          let mobileBaseCwd = "";
+
+          if (isMobile) {
+            const requestedSessionId =
+              typeof msg.sessionId === "string" && msg.sessionId.trim()
+                ? msg.sessionId.trim()
+                : "";
+            if (requestedSessionId) {
+              const entry = registry.getSession(requestedSessionId);
+              if (!entry) {
+                reply({ ok: false, error: `Session not found: ${requestedSessionId}` });
+                return;
+              }
+              scopeEntries = [entry];
+              mobileBaseCwd = resolveScopedBaseCwd(cwd, scopeEntries) || entry.cwd || "";
+            } else {
+              scopeEntries = Array.from(registry.sessions.values());
+              mobileBaseCwd = resolveScopedBaseCwd(cwd, scopeEntries) || "";
+            }
+          }
+
           const items = {};
           for (const raw of rawPaths) {
             if (typeof raw !== "string" || !raw.trim()) continue;
-            items[raw] = resolveLocalMediaFile({
-              filePath: raw,
-              cwd,
+            if (!isMobile) {
+              items[raw] = resolveLocalMediaFile({
+                filePath: raw,
+                cwd,
+                cacheDir: config.mediaCacheDir,
+                appHome: config.appHome,
+              });
+              continue;
+            }
+            items[raw] = resolveScopedMediaFile({
+              rawPath: raw,
+              baseCwd: mobileBaseCwd,
+              scopeEntries,
               cacheDir: config.mediaCacheDir,
               appHome: config.appHome,
             });
           }
+          reply({ ok: true, data: { items } });
+          return;
+        }
+
+        case "render_math": {
+          if (ws.authScope !== "desktop") {
+            reply({ ok: false, error: "Forbidden for mobile token" });
+            return;
+          }
+          const items = renderMathBatch({
+            items: msg.items,
+            cacheDir: config.mediaCacheDir,
+            appHome: config.appHome,
+          });
           reply({ ok: true, data: { items } });
           return;
         }

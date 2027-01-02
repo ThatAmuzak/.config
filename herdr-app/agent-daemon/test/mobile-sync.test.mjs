@@ -8,7 +8,7 @@ import { ClaudeStreamJsonAdapter } from "../src/adapters/claude-stream-json.mjs"
 import { CodexAppServerAdapter } from "../src/adapters/codex-app-server.mjs";
 import { OpencodeAcpAdapter } from "../src/adapters/opencode-acp.mjs";
 import { PiRpcAdapter } from "../src/adapters/pi-rpc.mjs";
-import { compactSummary, diffCompactSummary } from "../src/mobile-sync.mjs";
+import { compactSummary, diffCompactSummary, projectEventToMobileOp } from "../src/mobile-sync.mjs";
 import { SessionRegistry } from "../src/registry.mjs";
 import { createDaemonServer } from "../src/server.mjs";
 import { SessionTimeline } from "../src/timeline.mjs";
@@ -384,9 +384,10 @@ test("real-time subagent spawn push, untracked status/preview diffs, and cold su
   assert.equal(openResp.data.session.prev, "Found 2 issues in app.js.");
   assert.ok(openResp.data.slice);
   assert.equal(openResp.data.slice.mode, "tail");
-  assert.equal(openResp.data.slice.items.length, 4);
+  assert.equal(openResp.data.slice.items.length, 5);
   assert.equal(openResp.data.slice.items[0].text, "Review PR #42");
   assert.equal(openResp.data.slice.items[3].text, "Found 2 issues in app.js.");
+  assert.equal(openResp.data.slice.items[4].role, "turn_summary");
   assert.ok(openResp.data.slice.ep);
 });
 
@@ -633,15 +634,78 @@ test("all 5 adapters generate unique per-instance message ID prefixes and Sessio
   assert.equal(a2End.messageId, a2Start.messageId);
 
   // Strict ordering & uniqueness:
-  // [user-1, asst-1, tool-old-1, user-1-s*, tool-new-1, asst-1-s*]
-  assert.equal(tl.items.length, 6);
+  // [user-1, asst-1, tool-old-1, turn_summary, user-1-s*, tool-new-1, asst-1-s*, turn_summary]
+  assert.equal(tl.items.length, 8);
   const idSet = new Set(tl.items.map((it) => it.id));
-  assert.equal(idSet.size, 6);
+  assert.equal(idSet.size, 8);
   assert.equal(tl.items[0].text, "First prompt");
   assert.equal(tl.items[1].text, "First reply");
   assert.equal(tl.items[2].id, "tool-old-1");
-  assert.equal(tl.items[3].text, "Second prompt after reload");
-  assert.equal(tl.items[4].id, "tool-new-1");
-  assert.equal(tl.items[5].text, "Second reply after tool");
+  assert.equal(tl.items[3].role, "turn_summary");
+  assert.equal(tl.items[4].text, "Second prompt after reload");
+  assert.equal(tl.items[5].id, "tool-new-1");
+  assert.equal(tl.items[6].text, "Second reply after tool");
+  assert.equal(tl.items[7].role, "turn_summary");
   assert.equal(tl.getSummary().lastPreview, "Second reply after tool");
+});
+
+test("SessionTimeline tracks turn duration, appends turn_summary, skips it in preview, preserves activeTurnStartedAt, and mobile-sync emits dur/ts", () => {
+  const tl = new SessionTimeline({ id: "s_dur", harness: "agy", cwd: "C:/repo" });
+  tl.apply({ type: "session_ready", ts: 1000 });
+
+  // Prompt starts the turn clock.
+  tl.apply({ type: "user_message", messageId: "u1", text: "Do work", ts: 2000 });
+  tl.apply({ type: "turn_started", ts: 2050 });
+  assert.equal(tl.activeTurnStartedAt, 2000);
+
+  // Mid-turn steer must NOT reset activeTurnStartedAt.
+  tl.apply({ type: "user_message", messageId: "u1_s", text: "Also check Y", delivery: "steer", ts: 5000 });
+  assert.equal(tl.activeTurnStartedAt, 2000);
+
+  // Snapshot round-trip preserves activeTurnStartedAt.
+  const exported = tl.exportState();
+  assert.equal(exported.activeTurnStartedAt, 2000);
+  const tl2 = new SessionTimeline({ id: "s_dur", harness: "agy", cwd: "C:/repo" });
+  tl2.restoreState(exported);
+  assert.equal(tl2.activeTurnStartedAt, 2000);
+
+  tl2.apply({ type: "message_start", role: "assistant", messageId: "a1", ts: 6000 });
+  tl2.apply({ type: "text_delta", messageId: "a1", delta: "All done.", ts: 6100 });
+  const meEv = tl2.apply({ type: "message_end", role: "assistant", messageId: "a1", text: "All done.", ts: 8000 });
+  const tcEv = tl2.apply({ type: "turn_completed", ts: 14500 });
+
+  assert.equal(tl2.activeTurnStartedAt, null);
+  assert.equal(tcEv.turnDurationMs, 12500);
+  assert.equal(tcEv.usage.turnDurationMs, 12500);
+  assert.ok(tcEv.turnSummaryItem);
+  assert.equal(tcEv.turnSummaryItem.role, "turn_summary");
+  assert.equal(tcEv.turnSummaryItem.durationMs, 12500);
+  assert.equal(tcEv.turnSummaryItem.ts, 14500);
+
+  // Home preview skips turn_summary and keeps assistant text.
+  assert.equal(tl2.getSummary().lastPreview, "All done.");
+
+  // Mobile tail projection preserves role, durationMs, and ts.
+  const tail = tl2.getTimelineTail(10, { mobile: true });
+  const lastMobile = tail.items[tail.items.length - 1];
+  assert.equal(lastMobile.role, "turn_summary");
+  assert.equal(lastMobile.durationMs, 12500);
+  assert.equal(lastMobile.ts, 14500);
+
+  // Mobile compact ops include dur/ts on tc and ts on me.
+  const meOp = projectEventToMobileOp(meEv, tl2);
+  assert.equal(meOp.ts, 8000);
+  const tcOp = projectEventToMobileOp(tcEv, tl2);
+  assert.equal(tcOp.t, "tc");
+  assert.equal(tcOp.dur, 12500);
+  assert.equal(tcOp.ts, 14500);
+
+  // Aborted / errored turns do NOT append turn_summary.
+  const countBefore = tl2.items.length;
+  tl2.apply({ type: "user_message", messageId: "u2", text: "Abort me", ts: 20000 });
+  tl2.apply({ type: "turn_started", ts: 20010 });
+  tl2.apply({ type: "text_delta", messageId: "a2", delta: "partial", ts: 20500 });
+  tl2.apply({ type: "turn_completed", aborted: true, ts: 21000 });
+  assert.equal(tl2.items.filter((i) => i.role === "turn_summary").length, 1);
+  assert.equal(tl2.items.length, countBefore + 2);
 });

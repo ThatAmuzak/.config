@@ -67,7 +67,7 @@ function inferLanguageForFile(filePath) {
   return LANGUAGE_BY_EXT[ext] || "text";
 }
 
-function resolveFileCandidatePath(rawPath, cwd) {
+export function resolveFileCandidatePath(rawPath, cwd) {
   if (typeof rawPath !== "string") return null;
   let cleaned = rawPath.trim();
   if (!cleaned || cleaned.includes("\0")) return null;
@@ -105,14 +105,52 @@ function resolveFileCandidatePath(rawPath, cwd) {
   return direct;
 }
 
-function normalizeForPathCompare(p) {
+export function normalizeForPathCompare(p) {
   const resolved = path.resolve(p).replace(/\\/g, "/");
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-function isRealPathInside(realTarget, realParent) {
+export function isRealPathInside(realTarget, realParent) {
   const rel = path.relative(realParent, realTarget);
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+export function isRealPathAllowedInSession(realTarget, entry, { includeTextMedia = false } = {}) {
+  let realCwd;
+  try {
+    realCwd = fs.realpathSync(entry.cwd);
+  } catch {
+    realCwd = path.resolve(entry.cwd);
+  }
+
+  if (isRealPathInside(realTarget, realCwd)) {
+    return true;
+  }
+  const targetNorm = normalizeForPathCompare(realTarget);
+  const matchesAny = (list) => {
+    for (const refPath of list) {
+      const resolvedRef = resolveFileCandidatePath(refPath, entry.cwd);
+      if (!resolvedRef) continue;
+      try {
+        const realRef = fs.realpathSync(resolvedRef);
+        if (normalizeForPathCompare(realRef) === targetNorm) {
+          return true;
+        }
+      } catch {
+        // Ignore missing referenced file.
+      }
+    }
+    return false;
+  };
+  if (matchesAny(entry.timeline.getReferencedFilePaths())) {
+    return true;
+  }
+  if (includeTextMedia && typeof entry.timeline.getReferencedMediaPaths === "function") {
+    if (matchesAny(entry.timeline.getReferencedMediaPaths())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function trimTrailingPartialUtf8(buf) {
@@ -188,24 +226,7 @@ export function handleFileRequest(reqUrl, res, registry) {
     realCwd = path.resolve(entry.cwd);
   }
 
-  let allowed = isRealPathInside(realTarget, realCwd);
-  if (!allowed) {
-    const targetNorm = normalizeForPathCompare(realTarget);
-    const referenced = entry.timeline.getReferencedFilePaths();
-    for (const refPath of referenced) {
-      const resolvedRef = resolveFileCandidatePath(refPath, entry.cwd);
-      if (!resolvedRef) continue;
-      try {
-        const realRef = fs.realpathSync(resolvedRef);
-        if (normalizeForPathCompare(realRef) === targetNorm) {
-          allowed = true;
-          break;
-        }
-      } catch {
-        // Ignore missing referenced file.
-      }
-    }
-  }
+  const allowed = isRealPathAllowedInSession(realTarget, entry);
 
   if (!allowed) {
     sendJson(res, 403, { ok: false, error: "Forbidden: file outside session scope" });

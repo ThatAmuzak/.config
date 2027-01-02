@@ -10,5 +10,8 @@
     "reload": "node ./launcher.mjs --reload",
     "restart": "node ./launcher.mjs --restart",
     "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@mathjax/src": "^4.1.3"
   }
 }

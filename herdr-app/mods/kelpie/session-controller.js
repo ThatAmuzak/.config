@@ -1,6 +1,7 @@
-import { checking, exec, home, notify, panes, run, setShared, shared, terminals } from "herdr";
+import { checking, exec, home, notify, panes, run, setShared, shared, spaces, terminals } from "herdr";
 import {
   collectCandidateFilePaths,
+  collectUnresolvedMathItems,
   collectUnresolvedMediaPaths,
   folderDisplay,
   isMediaFilePath,
@@ -15,6 +16,7 @@ import {
   SHARED_PANES_KEY,
   SHARED_PENDING_CLOSES_KEY,
 } from "./protocol.js";
+import { extractSnapshotDraftState } from "./draft-sync.js";
 import { resetScrollWindowState } from "./scroll-window.js";
 import { applyEvent, applySnapshot } from "./timeline-state.js";
 
@@ -68,11 +70,31 @@ const SKIP_PANE_META_EVENTS = new Set([
   "queue_update",
 ]);
 
+function resolveRemotePaneCloseAction(paneId, allSpaces, allPanes) {
+  if (!paneId) return null;
+  const paneList = Array.isArray(allPanes) ? allPanes : [];
+  const targetPane = paneList.find((p) => p?.pane === paneId);
+  if (!targetPane) return null;
+  const tabId = targetPane.tab;
+  const tabPaneCount = tabId ? paneList.filter((p) => p?.tab === tabId).length : 0;
+  if (!tabId || tabPaneCount !== 1) {
+    return { cmd: "pane.close", args: { pane: paneId } };
+  }
+  const spaceList = Array.isArray(allSpaces) ? allSpaces : [];
+  const space = spaceList.find((s) => Array.isArray(s?.tabs) && s.tabs.some((tb) => tb?.id === tabId));
+  if (space && space.tabs.length === 1) {
+    return { cmd: "space.close", args: { id: space.id, confirmed: true } };
+  }
+  return { cmd: "tab.close", args: { id: tabId, confirmed: true } };
+}
+
 export class SessionController {
   constructor(view) {
     this.view = view;
     this.scannedMediaRev = new WeakMap();
     this.scannedFileRev = new WeakMap();
+    this.scannedMathRev = new WeakMap();
+    this.lastMathStyleKey = "";
   }
 
   resetViewCachesForSessionReset() {
@@ -84,11 +106,16 @@ export class SessionController {
     v.mediaPending.clear();
     v.fileExistsCache.clear();
     v.fileCheckPending.clear();
+    v.mathCache.clear();
+    v.mathPending.clear();
     v.rowCache = new WeakMap();
     v.fileExistsVersion += 1;
     v.mediaVersion += 1;
+    v.mathVersion += 1;
     this.scannedMediaRev = new WeakMap();
     this.scannedFileRev = new WeakMap();
+    this.scannedMathRev = new WeakMap();
+    this.lastMathStyleKey = "";
     if (v.scrollSyncTimer) {
       try {
         v.scrollSyncTimer.cancel?.();
@@ -195,15 +222,15 @@ export class SessionController {
         if (snapshot) {
           if (restoredFromShared) v.initialPromptSent = true;
           applySnapshot(v.timeline, snapshot);
-          const remoteDraft = snapshot.draft ?? snapshot.session?.draft ?? null;
-          if (remoteDraft && typeof remoteDraft.text === "string" && remoteDraft.text.length > 0) {
-            v.composer.applyRemoteDraft(remoteDraft, taskCx, { fromSnapshot: true });
-          } else if ((v.input?.value?.() ?? "").length > 0) {
-            v.composer.flushDraftSync(taskCx);
-          }
+          const remoteDraftState = extractSnapshotDraftState(snapshot);
+          v.composer.applyRemoteDraft(remoteDraftState, taskCx, {
+            fromSnapshot: true,
+            isReconnect: Boolean(isReconnect),
+          });
           v.rebuildRows();
           this.scheduleMediaResolve(taskCx);
           this.scheduleFileExistsCheck(taskCx);
+          this.scheduleMathResolve(taskCx);
           this.syncApprovalState();
           if (v.autoFollow) v.scrollToBottom(taskCx);
           v.registry.persistSessionRef();
@@ -359,6 +386,12 @@ export class SessionController {
 
     if (res.sessionReset) {
       this.resetViewCachesForSessionReset();
+      if ((v.input?.value?.() ?? "").length > 0 || v.lastSyncedDraftText) {
+        v.composer.invalidatePendingDraftSync();
+        v.composer.setProgrammaticValue("", 0);
+        v.lastSyncedDraftText = "";
+        v.lastLocalEditAt = 0;
+      }
     }
 
     v.rebuildRows();
@@ -372,6 +405,7 @@ export class SessionController {
     if (shouldProbePaths) {
       this.scheduleMediaResolve(cx);
       this.scheduleFileExistsCheck(cx);
+      this.scheduleMathResolve(cx);
     }
 
     this.syncApprovalState();
@@ -531,6 +565,86 @@ export class SessionController {
         if (v.fileCheckQueued && !v.closed) {
           v.fileCheckQueued = false;
           this.scheduleFileExistsCheck(taskCx);
+        }
+      }
+    });
+  }
+
+  scheduleMathResolve(cx) {
+    const v = this.view;
+    if (checking() || v.closed || !cx || !v.client?.connected) return;
+    if (v.mathResolveInFlight) {
+      v.mathResolveQueued = true;
+      return;
+    }
+    const { color, fontSize } = v.currentMathStyle();
+    const styleKey = `${color}|${fontSize}`;
+    if (styleKey !== this.lastMathStyleKey) {
+      this.lastMathStyleKey = styleKey;
+      this.scannedMathRev = new WeakMap();
+    }
+    const itemsToScan = [];
+    for (let i = 0; i < v.timeline.items.length; i++) {
+      const item = v.timeline.items[i];
+      if (!item) continue;
+      if (Number.isInteger(item._rev) && this.scannedMathRev.get(item) === item._rev) continue;
+      itemsToScan.push(item);
+      if (Number.isInteger(item._rev)) this.scannedMathRev.set(item, item._rev);
+    }
+    if (itemsToScan.length === 0) return;
+    const unresolved = collectUnresolvedMathItems(itemsToScan, {
+      color,
+      fontSize,
+      mathCache: v.mathCache,
+      expandedSkills: v.expandedSkills,
+      sessionStreaming: Boolean(v.timeline.meta?.streaming) && v.connState === "connected",
+    }).filter((entry) => !v.mathPending.has(entry.key));
+    if (unresolved.length === 0) return;
+
+    const batch = unresolved.slice(0, 32);
+    for (const entry of batch) v.mathPending.add(entry.key);
+    v.mathResolveInFlight = true;
+
+    cx.spawn(async (taskCx) => {
+      let resolvedItems = null;
+      try {
+        if (v.client?.connected) {
+          const res = await v.client.request(
+            "render_math",
+            { items: batch },
+            { cx: taskCx, timeoutMs: 10000 }
+          );
+          if (res && typeof res.items === "object") resolvedItems = res.items;
+        }
+      } catch (err) {
+        const msg = String(err?.message ?? err);
+        console.warn("kelpie render_math failed:", msg);
+      } finally {
+        let changed = false;
+        for (const entry of batch) {
+          v.mathPending.delete(entry.key);
+          if (!resolvedItems) continue;
+          const result = Object.prototype.hasOwnProperty.call(resolvedItems, entry.key)
+            ? resolvedItems[entry.key]
+            : null;
+          if (!result) continue;
+          v.mathCache.set(entry.key, result);
+          changed = true;
+        }
+        v.mathResolveInFlight = false;
+        if (changed && !v.closed) {
+          v.mathVersion += 1;
+          const atBottom = v.isViewportAtBottom();
+          v.rebuildRows();
+          if (atBottom) {
+            v.autoFollow = true;
+            v.scrollToBottom(taskCx);
+          }
+          taskCx.notify();
+        }
+        if (v.mathResolveQueued && !v.closed) {
+          v.mathResolveQueued = false;
+          this.scheduleMathResolve(taskCx);
         }
       }
     });
@@ -811,7 +925,7 @@ export class SessionController {
 
     const builtinMatch =
       attachments.length === 0
-        ? /^\/(tree|models|model|resume|new|clear|exit|quit|copy)$/i.exec(text)
+        ? /^\/(usage|status|tree|models|model|resume|new|clear|exit|quit|copy)$/i.exec(text)
         : null;
     if (builtinMatch) {
       this.handleBuiltinCommand(builtinMatch[1], cx);
@@ -831,10 +945,11 @@ export class SessionController {
     v.sending = true;
     v.lastSendAt = now;
     v.composer.clearCtrlCHint();
-    v.composer.cancelDraftSyncTimer();
+    v.composer.invalidatePendingDraftSync();
     v.lastSyncedDraftText = "";
+    v.lastLocalEditAt = 0;
     v.pendingAttachments = [];
-    v.composer.setValue("", 0, true);
+    v.composer.setProgrammaticValue("", 0);
     if (text) {
       v.promptHistory.push(text);
       if (v.promptHistory.length > MAX_HISTORY) v.promptHistory.shift();
@@ -886,26 +1001,41 @@ export class SessionController {
   handleBuiltinCommand(name, cx, arg = "") {
     const v = this.view;
     const cmd = String(name || "").toLowerCase();
+    const clearLocalSlashInput = () => {
+      const hadSynced = Boolean(v.lastSyncedDraftText);
+      v.composer.invalidatePendingDraftSync();
+      v.composer.setProgrammaticValue("", 0);
+      v.lastLocalEditAt = 0;
+      if (hadSynced) {
+        v.composer.flushDraftSync(cx);
+      }
+    };
+    if (cmd === "usage" || cmd === "status") {
+      clearLocalSlashInput();
+      v.picker = null;
+      v.openUsagePanel(cx);
+      return true;
+    }
     if (cmd === "search") {
-      v.composer.setValue("", 0, true);
+      clearLocalSlashInput();
       v.picker = null;
       v.pickers.openSearchPicker(cx, arg);
       return true;
     }
     if (cmd === "tree") {
-      v.composer.setValue("", 0, true);
+      clearLocalSlashInput();
       v.picker = null;
       v.pickers.openTreePicker(cx);
       return true;
     }
     if (cmd === "models" || cmd === "model") {
-      v.composer.setValue("", 0, true);
+      clearLocalSlashInput();
       v.picker = null;
       v.pickers.openModelSwitchPicker(cx);
       return true;
     }
     if (cmd === "copy") {
-      v.composer.setValue("", 0, true);
+      clearLocalSlashInput();
       v.picker = null;
       v.copyLastAssistantMessage(cx);
       v.input.focus();
@@ -913,21 +1043,27 @@ export class SessionController {
       return true;
     }
     if (cmd === "resume") {
-      v.composer.setValue("", 0, true);
+      clearLocalSlashInput();
       v.picker = null;
       v.pickers.openResumePicker(cx);
       return true;
     }
     if (cmd === "clear" || cmd === "new") {
-      v.composer.cancelDraftSyncTimer();
+      v.composer.invalidatePendingDraftSync();
       v.lastSyncedDraftText = "";
-      v.composer.setValue("", 0, true);
+      v.lastLocalEditAt = 0;
+      v.composer.setProgrammaticValue("", 0);
       v.picker = null;
+      v.usagePanel = null;
       if (v.sessionId && v.client?.connected) {
         const sid = v.sessionId;
         cx.spawn(async (taskCx) => {
           try {
-            await v.client.request("new_session", { sessionId: sid }, { cx: taskCx });
+            await v.client.request(
+              "new_session",
+              { sessionId: sid, clientId: v.clientId },
+              { cx: taskCx }
+            );
           } catch (err) {
             notify({ title: "New chat failed", body: String(err?.message ?? err), level: "error", timeout: 2500 });
           }
@@ -947,6 +1083,7 @@ export class SessionController {
       v.exitInFlight = true;
       v.composer.setValue("", 0, true);
       v.picker = null;
+      v.usagePanel = null;
       const sid = v.sessionId || v.timeline.meta.id || null;
       const paneKey = v.registry.resolvePaneKey();
       const termId = v.viewProps.terminalId || v.timeline.meta.terminalId || "";
@@ -1079,7 +1216,8 @@ export class SessionController {
     }
 
     if (paneKey) {
-      run("pane.close", { pane: paneKey });
+      const action = resolveRemotePaneCloseAction(paneKey, spaces(), panes());
+      if (action) run(action.cmd, action.args);
     }
 
     const parkedTermAlive = Boolean(

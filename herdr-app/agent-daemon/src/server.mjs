@@ -359,6 +359,12 @@ export function createDaemonServer({
           return;
         }
 
+        if (sub === "usage" && method === "GET") {
+          const data = await registry.runAction(sessionId, "get_usage", {});
+          sendJson(res, 200, { ok: true, data });
+          return;
+        }
+
         if (sub && method === "POST") {
           const body = await readJsonBody(req);
           const action = sub === "draft" ? "set_draft" : sub.replaceAll("-", "_");

@@ -267,43 +267,57 @@ const parentDaemonSession =
 const parentTerminalInfo =
   !legacyHc && parent && !isDaemonSessionId(parent) ? resolveHcTerminalInfo(parent) : null;
 
-let resolvedHarness = harness || explicitInferredHarness || templateHarness;
-if (!resolvedHarness && parentDaemonSession?.harness && !explicitModel && !templateModel) {
-  resolvedHarness = parentDaemonSession.harness;
-}
-if (!resolvedHarness) {
-  resolvedHarness = "pi";
-}
+let resolvedHarness =
+  harness ||
+  explicitInferredHarness ||
+  (!noModelInherit ? parentDaemonSession?.harness : null) ||
+  templateHarness ||
+  "pi";
 
-const templateMatchesHarness = !templateHarness || templateHarness === resolvedHarness;
-let resolvedProvider =
-  explicitProvider || (!explicitModel && templateMatchesHarness ? templateProvider : null);
-let resolvedModel = explicitModel || (templateMatchesHarness ? templateModel : null);
-let resolvedThinking = thinking || templateThinking;
-
-if (!resolvedModel && !noModelInherit && parent) {
-  if (parentDaemonSession?.model?.id) {
-    const parentHarness = parentDaemonSession.harness || null;
-    if (!parentHarness || parentHarness === resolvedHarness) {
-      resolvedProvider = parentDaemonSession.model.provider || null;
-      resolvedModel = parentDaemonSession.model.id;
-    }
-  } else if (!isDaemonSessionId(parent) && resolvedHarness === "pi") {
-    const safeParent = parent.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const stateFile = path.join(piDir, "herdr-agents", "session-models", `${safeParent}.json`);
-    if (fs.existsSync(stateFile)) {
-      try {
-        const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-        if (state?.provider && state?.model) {
-          resolvedProvider = String(state.provider);
-          resolvedModel = String(state.model);
-        }
-      } catch {
-        // Fall back to harness defaults if unreadable.
-      }
+let legacyPiState = null;
+if (!noModelInherit && parent && !isDaemonSessionId(parent) && resolvedHarness === "pi") {
+  const safeParent = parent.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const stateFile = path.join(piDir, "herdr-agents", "session-models", `${safeParent}.json`);
+  if (fs.existsSync(stateFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      if (parsed && typeof parsed === "object") legacyPiState = parsed;
+    } catch {
+      // Fall back to harness/template defaults if unreadable.
     }
   }
 }
+
+const templateMatchesHarness = !templateHarness || templateHarness === resolvedHarness;
+const parentMatchesHarness = !parentDaemonSession?.harness || parentDaemonSession.harness === resolvedHarness;
+
+let inheritedProvider = null;
+let inheritedModel = null;
+if (!noModelInherit && parent) {
+  if (parentDaemonSession?.model?.id && parentMatchesHarness) {
+    inheritedProvider = parentDaemonSession.model.provider || null;
+    inheritedModel = parentDaemonSession.model.id;
+  } else if (legacyPiState?.provider && legacyPiState?.model) {
+    inheritedProvider = String(legacyPiState.provider);
+    inheritedModel = String(legacyPiState.model);
+  }
+}
+
+const resolvedProvider =
+  explicitProvider ||
+  (!explicitModel ? inheritedProvider || (templateMatchesHarness ? templateProvider : null) : null);
+const resolvedModel =
+  explicitModel || inheritedModel || (templateMatchesHarness ? templateModel : null);
+
+let inheritedThinking = null;
+if (!noModelInherit && parent) {
+  if (parentDaemonSession?.thinkingLevel && parentMatchesHarness) {
+    inheritedThinking = String(parentDaemonSession.thinkingLevel).trim() || null;
+  } else if (legacyPiState?.thinking) {
+    inheritedThinking = String(legacyPiState.thinking).trim() || null;
+  }
+}
+const resolvedThinking = thinking || inheritedThinking || templateThinking;
 
 if (legacyHc) {
   if (!template && resolvedHarness !== "pi") {
@@ -316,7 +330,7 @@ if (legacyHc) {
       i++;
       continue;
     }
-    if (thinking && tok === "--thinking") {
+    if (resolvedThinking && (tok === "--thinking" || tok === "--effort")) {
       i++;
       continue;
     }
@@ -329,8 +343,8 @@ if (legacyHc) {
   } else if (resolvedModel) {
     insert.push("--model", resolvedModel);
   }
-  if (thinking) {
-    insert.push("--thinking", thinking);
+  if (resolvedThinking) {
+    insert.push("--thinking", resolvedThinking);
   }
 
   let finalPiArgs = [filtered[0], ...insert, ...filtered.slice(1)];

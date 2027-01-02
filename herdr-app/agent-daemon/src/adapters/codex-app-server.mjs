@@ -18,6 +18,7 @@ import {
   computeContextPercent,
   formatError,
 } from "../protocol.mjs";
+import { mergeCodexRateLimits, normalizeCodexRateLimits } from "../quota.mjs";
 import {
   buildChildEnv,
   buildMediaCtx,
@@ -623,8 +624,11 @@ export class CodexAppServerAdapter {
     this.contextWindow = null;
     this.contextTokens = null;
     this.totals = zeroUsageTotals({ reasoningTokens: null });
+    this.accountInfo = null;
+    this.cachedRateLimits = null;
 
     this.toolMeta = new Map();
+    this.pendingSteers = [];
     this.streamedItemIds = new Set();
     this.completedItemIds = new Set();
     this.currentAssistant = null;
@@ -770,6 +774,7 @@ export class CodexAppServerAdapter {
     this.streaming = true;
     this.turnAborted = false;
     this.turnStartMs = performance.now();
+    this.#clearPendingSteers({ emitUpdate: true });
     this.#beginTurnIdWaiter();
 
     this.onEvent({
@@ -876,6 +881,18 @@ export class CodexAppServerAdapter {
     const input = buildCodexUserInputs(messageText, opts.images, mediaCtx);
     const media = extractMediaFromPromptImages(opts.images, mediaCtx);
 
+    const steerEntry = {
+      text: messageText,
+      media,
+      ts: Date.now(),
+    };
+    this.pendingSteers.push(steerEntry);
+    this.onEvent({
+      type: "queue_update",
+      steering: this.pendingSteers.map((s) => s.text),
+      followUp: [],
+    });
+
     let res;
     try {
       res = await this.#sendRequest(
@@ -888,6 +905,15 @@ export class CodexAppServerAdapter {
         SESSION_OP_TIMEOUT_MS
       );
     } catch (err) {
+      const idx = this.pendingSteers.indexOf(steerEntry);
+      if (idx !== -1) {
+        this.pendingSteers.splice(idx, 1);
+        this.onEvent({
+          type: "queue_update",
+          steering: this.pendingSteers.map((s) => s.text),
+          followUp: [],
+        });
+      }
       const rawMsg = formatError(err);
       const errInfo = recordField(recordField(err?.data).codexErrorInfo);
       if (errInfo.activeTurnNotSteerable) {
@@ -899,14 +925,6 @@ export class CodexAppServerAdapter {
       }
       throw err;
     }
-
-    this.onEvent({
-      type: "user_message",
-      messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
-      text: messageText,
-      ...(media.length > 0 ? { media } : {}),
-      delivery: "steer",
-    });
 
     return { steered: true, turnId: stringField(res?.turnId) || this.activeTurnId };
   }
@@ -920,6 +938,7 @@ export class CodexAppServerAdapter {
       return { aborted: false };
     }
     this.turnAborted = true;
+    this.#clearPendingSteers({ emitUpdate: true });
     this.#cancelPendingPrompts();
     if (this.activeTurnId) {
       try {
@@ -1061,6 +1080,53 @@ export class CodexAppServerAdapter {
     return { usage };
   }
 
+  async getUsage() {
+    const checkedAt = new Date().toISOString();
+    let readErr = null;
+    if (!this.closed && !this.exited && this.proc?.stdin?.writable) {
+      const rateLimitsPromise = this.#sendRequest("account/rateLimits/read", {}, 10000).catch((err) => {
+        readErr = err;
+        return null;
+      });
+      const accountPromise = this.accountInfo
+        ? Promise.resolve(this.accountInfo)
+        : this.#sendRequest("account/read", {}, 5000).catch(() => null);
+      const [rateLimitsRes, accountRes] = await Promise.all([rateLimitsPromise, accountPromise]);
+      if (accountRes && typeof accountRes === "object") {
+        this.accountInfo = accountRes;
+      }
+      if (rateLimitsRes && typeof rateLimitsRes === "object") {
+        this.cachedRateLimits = mergeCodexRateLimits(this.cachedRateLimits, rateLimitsRes);
+      }
+    }
+
+    if (this.cachedRateLimits) {
+      return normalizeCodexRateLimits(this.cachedRateLimits, this.accountInfo, checkedAt);
+    }
+
+    if (readErr) {
+      const msg = formatError(readErr);
+      const isAuth = /auth|login|unauthorized|401/i.test(msg);
+      return {
+        harness: "codex",
+        checkedAt,
+        plan: stringField(this.accountInfo?.account?.planType) || null,
+        account: stringField(this.accountInfo?.account?.email) || null,
+        description: null,
+        groups: [],
+        credits: null,
+        unavailable: {
+          reason: isAuth ? "unauthenticated" : "probe_failed",
+          message: isAuth
+            ? "Codex CLI is not authenticated. Run `codex login` to view rate limits."
+            : `Failed to fetch Codex rate limits: ${msg}`,
+        },
+      };
+    }
+
+    return normalizeCodexRateLimits({}, this.accountInfo, checkedAt);
+  }
+
   async respondToRequest(requestId, payload = {}) {
     if (!requestId) throw new Error("requestId is required");
     const pending = this.pendingPrompts.get(requestId);
@@ -1161,6 +1227,7 @@ export class CodexAppServerAdapter {
   }
 
   async #doClose() {
+    this.#clearPendingSteers({ emitUpdate: false });
     this.#cancelPendingPrompts();
 
     const child = this.proc;
@@ -1559,6 +1626,11 @@ export class CodexAppServerAdapter {
   #settleActiveTurnOnExit(message) {
     if (!this.streaming) return;
     this.#flushAssistant(this.turnAborted ? "cancelled" : "error");
+    if (this.turnAborted) {
+      this.#clearPendingSteers({ emitUpdate: true });
+    } else {
+      this.#flushPendingSteers({ requireNoTools: false });
+    }
     const turnDurationMs =
       this.turnStartMs !== null ? Math.round(performance.now() - this.turnStartMs) : null;
     this.turnStartMs = null;
@@ -1608,6 +1680,7 @@ export class CodexAppServerAdapter {
 
   #clearTransientState() {
     this.turnEpoch += 1;
+    this.#clearPendingSteers({ emitUpdate: true });
     this.#cancelPendingPrompts();
     this.toolMeta.clear();
     this.streamedItemIds.clear();
@@ -1621,6 +1694,37 @@ export class CodexAppServerAdapter {
     this.contextTokens = null;
     this.sessionName = null;
     this.totals = zeroUsageTotals({ reasoningTokens: null });
+  }
+
+  #clearPendingSteers({ emitUpdate = false } = {}) {
+    if (this.pendingSteers.length === 0) return;
+    this.pendingSteers = [];
+    if (emitUpdate) {
+      this.onEvent({ type: "queue_update", steering: [], followUp: [] });
+    }
+  }
+
+  #flushPendingSteers({ requireNoTools = true } = {}) {
+    if (this.pendingSteers.length === 0) return false;
+    if (requireNoTools && this.toolMeta.size > 0) return false;
+    const toFlush = this.pendingSteers.splice(0);
+    this.#flushAssistant(null);
+    for (const steer of toFlush) {
+      this.onEvent({
+        type: "user_message",
+        messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
+        text: steer.text,
+        ...(steer.media && steer.media.length > 0 ? { media: steer.media } : {}),
+        delivery: "steer",
+        ts: steer.ts,
+      });
+    }
+    this.onEvent({
+      type: "queue_update",
+      steering: [],
+      followUp: [],
+    });
+    return true;
   }
 
   #ensureAssistantBlock(itemId, blockType) {
@@ -1912,6 +2016,7 @@ export class CodexAppServerAdapter {
       case "item/plan/delta": {
         const delta = typeof p.delta === "string" ? p.delta : "";
         if (!delta) break;
+        this.#flushPendingSteers({ requireNoTools: true });
         const itemId = stringField(p.itemId);
         if (itemId) this.streamedItemIds.add(itemId);
         const slot = this.#ensureAssistantBlock(itemId, "text");
@@ -1929,6 +2034,7 @@ export class CodexAppServerAdapter {
       case "item/reasoning/textDelta": {
         const delta = typeof p.delta === "string" ? p.delta : "";
         if (!delta) break;
+        this.#flushPendingSteers({ requireNoTools: true });
         const itemId = stringField(p.itemId);
         if (itemId) this.streamedItemIds.add(itemId);
         const slot = this.#ensureAssistantBlock(itemId, "thinking");
@@ -2024,6 +2130,11 @@ export class CodexAppServerAdapter {
         break;
       }
 
+      case "account/rateLimits/updated": {
+        this.cachedRateLimits = mergeCodexRateLimits(this.cachedRateLimits, p);
+        break;
+      }
+
       case "thread/tokenUsage/updated": {
         const tu = recordField(p.tokenUsage);
         if (tu.total) {
@@ -2091,6 +2202,16 @@ export class CodexAppServerAdapter {
     const kind = item.type;
     const itemId = stringField(item.id);
     if (!itemId) return;
+
+    if (kind === "userMessage") {
+      this.#flushPendingSteers({ requireNoTools: false });
+      return;
+    }
+
+    if (kind === "reasoning" || kind === "agentMessage" || kind === "plan") {
+      this.#flushPendingSteers({ requireNoTools: true });
+      return;
+    }
 
     if (kind === "commandExecution") {
       this.#flushAssistant(null);
@@ -2259,6 +2380,7 @@ export class CodexAppServerAdapter {
     if (kind === "agentMessage" || kind === "plan") {
       const fullText = typeof item.text === "string" ? item.text : "";
       if (!this.streamedItemIds.has(itemId) && fullText) {
+        this.#flushPendingSteers({ requireNoTools: true });
         const slot = this.#ensureAssistantBlock(itemId, "text");
         slot.block.text += fullText;
         this.onEvent({
@@ -2276,6 +2398,7 @@ export class CodexAppServerAdapter {
       if (!this.streamedItemIds.has(itemId)) {
         const thought = extractReasoningItemText(item);
         if (thought) {
+          this.#flushPendingSteers({ requireNoTools: true });
           const slot = this.#ensureAssistantBlock(itemId, "thinking");
           slot.block.text += thought;
           this.onEvent({
@@ -2496,6 +2619,11 @@ export class CodexAppServerAdapter {
     const stopReason =
       status === "interrupted" ? "cancelled" : status === "failed" ? "error" : "end_turn";
     this.#flushAssistant(stopReason);
+    if (status === "interrupted" || this.turnAborted) {
+      this.#clearPendingSteers({ emitUpdate: true });
+    } else {
+      this.#flushPendingSteers({ requireNoTools: false });
+    }
 
     const turnDurationMs =
       Number.isFinite(turn.durationMs)

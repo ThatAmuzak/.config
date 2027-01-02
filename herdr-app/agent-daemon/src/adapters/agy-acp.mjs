@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -14,6 +14,7 @@ import {
   computeContextPercent,
   formatError,
 } from "../protocol.mjs";
+import { normalizeAgyUsagePayload } from "../quota.mjs";
 import {
   buildElicitationResponse,
   buildPermissionMessage,
@@ -333,6 +334,7 @@ export class AgyAcpAdapter {
     this.baseTotals = zeroUsageTotals({ reasoningTokens: null });
 
     this.toolMeta = new Map();
+    this.pendingSteers = [];
     this.currentAssistant = null;
     this.currentStepId = null;
     this.replayCollector = null;
@@ -472,6 +474,7 @@ export class AgyAcpAdapter {
     this.turnLastStopReason = null;
     this.turnLastError = null;
     this.turnStartMs = performance.now();
+    this.#clearPendingSteers({ emitUpdate: true });
 
     this.onEvent({
       type: "user_message",
@@ -504,16 +507,19 @@ export class AgyAcpAdapter {
     const media = extractMediaFromPromptImages(opts.images, this.#mediaCtx());
     const epoch = this.turnEpoch;
 
-    this.#flushAssistant(null);
-    this.onEvent({
-      type: "user_message",
-      messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
+    const steerEntry = {
       text: messageText,
-      ...(media.length > 0 ? { media } : {}),
-      delivery: "steer",
+      media,
+      ts: Date.now(),
+    };
+    this.pendingSteers.push(steerEntry);
+    this.onEvent({
+      type: "queue_update",
+      steering: this.pendingSteers.map((s) => s.text),
+      followUp: [],
     });
 
-    this.#launchPromptRpc(blocks, epoch, { isSteer: true });
+    this.#launchPromptRpc(blocks, epoch, { isSteer: true, steerEntry });
     return { steered: true, sessionId: this.nativeSessionId };
   }
 
@@ -526,6 +532,7 @@ export class AgyAcpAdapter {
       return { aborted: false };
     }
     this.turnAborted = true;
+    this.#clearPendingSteers({ emitUpdate: true });
     this.#sendNotify("session/cancel", { sessionId: this.nativeSessionId });
     this.#cancelPendingPrompts();
     return { aborted: true };
@@ -752,6 +759,59 @@ export class AgyAcpAdapter {
     return { usage };
   }
 
+  async getUsage() {
+    const checkedAt = new Date().toISOString();
+    if (typeof this.internal?.fetchUsage === "function") {
+      const raw = await this.internal.fetchUsage();
+      return normalizeAgyUsagePayload(raw, checkedAt);
+    }
+    const command =
+      this.internal?.usageCommand ||
+      this.config?.agyBinary ||
+      (process.platform === "win32" ? "agy.exe" : "agy");
+    const args = Array.isArray(this.internal?.usageArgs)
+      ? this.internal.usageArgs
+      : ["usage", "--json"];
+    try {
+      const stdout = await new Promise((resolve, reject) => {
+        execFile(
+          command,
+          args,
+          {
+            cwd: path.resolve(this.cwd),
+            env: buildChildEnv(this.internal, this.options, this.id),
+            timeout: 12000,
+            maxBuffer: 2 * 1024 * 1024,
+            windowsHide: true,
+          },
+          (err, out, stderr) => {
+            if (err) {
+              const detail = String(stderr || out || err.message || err).trim();
+              reject(new Error(detail || formatError(err)));
+              return;
+            }
+            resolve(String(out || ""));
+          }
+        );
+      });
+      return normalizeAgyUsagePayload(stdout, checkedAt);
+    } catch (err) {
+      return {
+        harness: "agy",
+        checkedAt,
+        plan: null,
+        account: null,
+        description: null,
+        groups: [],
+        credits: null,
+        unavailable: {
+          reason: "probe_failed",
+          message: `Failed to fetch agy usage: ${formatError(err)}`,
+        },
+      };
+    }
+  }
+
   async respondToRequest(requestId, payload = {}) {
     if (!requestId) throw new Error("requestId is required");
     const pending = this.pendingPrompts.get(requestId);
@@ -859,6 +919,7 @@ export class AgyAcpAdapter {
   }
 
   async #doClose() {
+    this.#clearPendingSteers({ emitUpdate: false });
     this.#cancelPendingPrompts();
 
     const child = this.proc;
@@ -880,9 +941,9 @@ export class AgyAcpAdapter {
     await terminateChildProcess(child, this.exitPromise, () => this.exited);
   }
 
-  #launchPromptRpc(blocks, epoch, { isSteer = false } = {}) {
+  #launchPromptRpc(blocks, epoch, { isSteer = false, steerEntry = null } = {}) {
     this.inFlightPrompts += 1;
-    const p = this.#runPromptRpc(blocks, epoch, { isSteer });
+    const p = this.#runPromptRpc(blocks, epoch, { isSteer, steerEntry });
     this.activeTurnPromises.add(p);
     p.finally(() => {
       this.activeTurnPromises.delete(p);
@@ -890,7 +951,7 @@ export class AgyAcpAdapter {
     return p;
   }
 
-  async #runPromptRpc(blocks, epoch, { isSteer = false } = {}) {
+  async #runPromptRpc(blocks, epoch, { isSteer = false, steerEntry = null } = {}) {
     try {
       const result = await this.#sendRequest(
         "session/prompt",
@@ -919,6 +980,7 @@ export class AgyAcpAdapter {
       }
 
       this.#flushAssistant(this.turnLastStopReason);
+      this.#flushPendingSteers({ requireNoTools: false });
       const turnDurationMs =
         this.turnStartMs !== null ? Math.round(performance.now() - this.turnStartMs) : null;
       this.turnStartMs = null;
@@ -947,6 +1009,17 @@ export class AgyAcpAdapter {
 
       // Defensive -32603 handling for steered prompts (e.g., race with a pending permission/question).
       if (isSteer && this.inFlightPrompts > 0) {
+        if (steerEntry) {
+          const idx = this.pendingSteers.indexOf(steerEntry);
+          if (idx !== -1) {
+            this.pendingSteers.splice(idx, 1);
+            this.onEvent({
+              type: "queue_update",
+              steering: this.pendingSteers.map((s) => s.text),
+              followUp: [],
+            });
+          }
+        }
         const msg =
           err && err.code === -32603
             ? "Steer could not be injected while the agent is waiting on an interaction."
@@ -956,6 +1029,11 @@ export class AgyAcpAdapter {
       }
 
       this.#flushAssistant(this.turnAborted && !this.exited ? "cancelled" : "error");
+      if (this.turnAborted) {
+        this.#clearPendingSteers({ emitUpdate: true });
+      } else {
+        this.#flushPendingSteers({ requireNoTools: false });
+      }
       const turnDurationMs =
         this.turnStartMs !== null ? Math.round(performance.now() - this.turnStartMs) : null;
       this.turnStartMs = null;
@@ -1372,6 +1450,7 @@ export class AgyAcpAdapter {
 
   #clearTransientState() {
     this.turnEpoch += 1;
+    this.#clearPendingSteers({ emitUpdate: true });
     this.#cancelPendingPrompts();
     this.toolMeta.clear();
     this.currentAssistant = null;
@@ -1388,6 +1467,37 @@ export class AgyAcpAdapter {
     this.hasNativeThoughtLevel = false;
     this.syntheticEffortMap.clear();
     this.baseTotals = zeroUsageTotals({ reasoningTokens: null });
+  }
+
+  #clearPendingSteers({ emitUpdate = false } = {}) {
+    if (this.pendingSteers.length === 0) return;
+    this.pendingSteers = [];
+    if (emitUpdate) {
+      this.onEvent({ type: "queue_update", steering: [], followUp: [] });
+    }
+  }
+
+  #flushPendingSteers({ requireNoTools = true } = {}) {
+    if (this.pendingSteers.length === 0) return false;
+    if (requireNoTools && this.toolMeta.size > 0) return false;
+    const toFlush = this.pendingSteers.splice(0);
+    this.#flushAssistant(null);
+    for (const steer of toFlush) {
+      this.onEvent({
+        type: "user_message",
+        messageId: `user-${this.msgIdPrefix}-${++this.messageSeq}`,
+        text: steer.text,
+        ...(steer.media && steer.media.length > 0 ? { media: steer.media } : {}),
+        delivery: "steer",
+        ts: steer.ts,
+      });
+    }
+    this.onEvent({
+      type: "queue_update",
+      steering: [],
+      followUp: [],
+    });
+    return true;
   }
 
   #ensureAssistantBlock(stepId, blockType) {
@@ -1623,9 +1733,17 @@ export class AgyAcpAdapter {
     }
 
     switch (kind) {
+      case "user_message_chunk": {
+        if (this.pendingSteers.length > 0) {
+          this.#flushPendingSteers({ requireNoTools: false });
+        }
+        break;
+      }
+
       case "agent_thought_chunk": {
         const delta = extractChunkText(update.content);
         if (!delta) break;
+        this.#flushPendingSteers({ requireNoTools: true });
         const slot = this.#ensureAssistantBlock(stringField(update.messageId), "thinking");
         slot.block.text += delta;
         this.onEvent({
@@ -1641,6 +1759,7 @@ export class AgyAcpAdapter {
         const delta = extractChunkText(update.content);
         const media = extractContentMedia(update.content, this.#mediaCtx());
         if (!delta && media.length === 0) break;
+        this.#flushPendingSteers({ requireNoTools: true });
         if (delta) {
           const slot = this.#ensureAssistantBlock(stringField(update.messageId), "text");
           slot.block.text += delta;

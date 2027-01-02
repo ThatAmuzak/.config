@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { extractTextMediaPaths } from "./media.mjs";
 import {
   DEFAULT_CAPABILITIES,
   computeCacheHitRate,
@@ -6,6 +7,12 @@ import {
   createEmptyUsage,
   normalizeCapabilities,
 } from "./protocol.mjs";
+import {
+  createSubagentCompletionTracker,
+  getCompletionSnapshot,
+  recordEvent as recordSubagentCompletionEvent,
+  recordOutboundReport as recordSubagentOutboundReport,
+} from "./subagent-completion.mjs";
 
 function createTimelineEpoch() {
   return crypto.randomBytes(6).toString("hex");
@@ -297,6 +304,15 @@ export function projectItemForMobile(
     return out;
   }
 
+  if (item.role === "turn_summary") {
+    return {
+      id: item.id,
+      role: "turn_summary",
+      durationMs: Number.isFinite(item.durationMs) ? item.durationMs : 0,
+      ts: item.ts ?? 0,
+    };
+  }
+
   return item;
 }
 const SKILL_INVOCATION_RE = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/;
@@ -390,6 +406,14 @@ export class SessionTimeline {
       startupContext: null,
       pendingRequests: [],
       draft: null,
+      draftRev: 0,
+      draftState: {
+        text: "",
+        rev: 0,
+        reason: "none",
+        updatedAt: 0,
+        sourceClientId: null,
+      },
       createdAt: now,
       updatedAt: now,
     };
@@ -402,6 +426,8 @@ export class SessionTimeline {
     this.assistantById = new Map();
     this.toolById = new Map();
     this.activeAssistantId = null;
+    this.activeTurnStartedAt = null;
+    this.subagentCompletion = createSubagentCompletionTracker({ sessionId: id });
   }
 
   apply(rawEvent) {
@@ -540,11 +566,34 @@ export class SessionTimeline {
         this.meta.status = "working";
         this.meta.streaming = true;
         this.meta.idleSince = null;
+        if (!Number.isFinite(this.activeTurnStartedAt) || this.activeTurnStartedAt <= 0) {
+          this.activeTurnStartedAt = ts;
+        }
         break;
       }
 
       case "turn_completed": {
         const ts = event.ts ?? Date.now();
+        const startedAt = this.activeTurnStartedAt;
+        let turnDurationMs = null;
+        if (Number.isFinite(startedAt) && startedAt > 0 && Number.isFinite(ts) && ts >= startedAt) {
+          turnDurationMs = Math.max(0, Math.round(ts - startedAt));
+        } else if (Number.isFinite(event.turnDurationMs) && event.turnDurationMs >= 0) {
+          turnDurationMs = Math.round(event.turnDurationMs);
+        } else if (Number.isFinite(event.usage?.turnDurationMs) && event.usage.turnDurationMs >= 0) {
+          turnDurationMs = Math.round(event.usage.turnDurationMs);
+        }
+        this.activeTurnStartedAt = null;
+
+        if (turnDurationMs !== null) {
+          event.turnDurationMs = turnDurationMs;
+          if (!event.usage) {
+            event.usage = { turnDurationMs };
+          } else if (event.usage.turnDurationMs === undefined || event.usage.turnDurationMs === null) {
+            event.usage = { ...event.usage, turnDurationMs };
+          }
+        }
+
         this.meta.streaming = false;
         this.meta.turnCount += 1;
         this.meta.lastTurnCompletedAt = ts;
@@ -555,10 +604,26 @@ export class SessionTimeline {
         this.activeAssistantId = null;
         this.remappedMessageIds.clear();
         if (event.usage) this.#mergeUsage(event.usage);
+
+        if (!event.aborted && !event.error && turnDurationMs !== null && this.#hasActivityInCurrentTurn()) {
+          const summaryId = this.#allocateUniqueId(`turn-summary-${this.seq}`);
+          const summaryItem = {
+            id: summaryId,
+            role: "turn_summary",
+            durationMs: turnDurationMs,
+            ts,
+          };
+          this.itemIds.add(summaryId);
+          this.items.push(summaryItem);
+          event.turnSummaryItem = summaryItem;
+        }
         break;
       }
 
       case "user_message": {
+        if (!this.meta.streaming && event.delivery !== "steer") {
+          this.activeTurnStartedAt = Number.isFinite(event.ts) && event.ts > 0 ? event.ts : Date.now();
+        }
         const userId = this.#allocateUniqueId(event.messageId || `user-${this.seq}`);
         if (userId !== event.messageId) event.messageId = userId;
         const userItem = {
@@ -861,6 +926,10 @@ export class SessionTimeline {
         break;
     }
 
+    if (!isRestoring) {
+      recordSubagentCompletionEvent(this.subagentCompletion, event);
+    }
+
     this.eventLog.push(event);
     if (this.eventLog.length > MAX_EVENT_LOG) {
       this.#compactEventLog();
@@ -973,6 +1042,50 @@ export class SessionTimeline {
     return Array.from(paths);
   }
 
+  getReferencedMediaPaths() {
+    const paths = new Set();
+    const add = (val) => {
+      if (typeof val === "string" && val.trim()) {
+        paths.add(val.trim());
+      }
+    };
+    const addFromText = (text) => {
+      if (typeof text !== "string" || !text.trim()) return;
+      for (const p of extractTextMediaPaths(text, this.meta.cwd)) {
+        add(p);
+      }
+    };
+    for (const item of this.items) {
+      if (!item || typeof item !== "object") continue;
+      if (Array.isArray(item.media)) {
+        for (const m of item.media) {
+          if (m && typeof m === "object") add(m.path);
+        }
+      }
+      if (item.role === "user") {
+        addFromText(item.text);
+      } else if (item.role === "assistant") {
+        if (Array.isArray(item.blocks) && item.blocks.length > 0) {
+          for (const block of item.blocks) {
+            if (block?.media?.path) add(block.media.path);
+            else if (block?.type === "text" && block.text) addFromText(block.text);
+          }
+        } else {
+          addFromText(item.text);
+        }
+      }
+    }
+    return Array.from(paths);
+  }
+
+  recordOutboundReport(info) {
+    return recordSubagentOutboundReport(this.subagentCompletion, info);
+  }
+
+  recordCompletionEvent(event) {
+    return recordSubagentCompletionEvent(this.subagentCompletion, event);
+  }
+
   getSummary() {
     return {
       ...this.meta,
@@ -980,6 +1093,9 @@ export class SessionTimeline {
       timelineEpoch: this.timelineEpoch,
       timelineCount: this.items.length,
       lastPreview: this.#computeLastPreview(),
+      ...(this.meta.isSubagent
+        ? { subagentCompletion: getCompletionSnapshot(this.subagentCompletion) }
+        : {}),
     };
   }
 
@@ -1100,6 +1216,14 @@ export class SessionTimeline {
       nativeSessionId: this.meta.nativeSessionId,
       sessionFile: this.meta.sessionFile,
       draft: this.meta.draft,
+      draftRev: this.meta.draftRev ?? 0,
+      draftState: this.meta.draftState ?? {
+        text: "",
+        rev: this.meta.draftRev ?? 0,
+        reason: "none",
+        updatedAt: 0,
+        sourceClientId: null,
+      },
       turnCount: this.meta.turnCount,
       createdAt: this.meta.createdAt,
       updatedAt: this.meta.updatedAt,
@@ -1113,6 +1237,8 @@ export class SessionTimeline {
         mode: "delta",
         session: this.getSummary(),
         draft: this.meta.draft,
+        draftRev: this.meta.draftRev ?? 0,
+        draftState: this.meta.draftState ?? null,
         events: this.getDeltaEvents(sinceSeq),
         seq: this.seq,
       };
@@ -1122,6 +1248,8 @@ export class SessionTimeline {
       mode: "full",
       session: this.getSummary(),
       draft: this.meta.draft,
+      draftRev: this.meta.draftRev ?? 0,
+      draftState: this.meta.draftState ?? null,
       timeline: this.items,
       seq: this.seq,
     };
@@ -1163,6 +1291,17 @@ export class SessionTimeline {
     return this.#allocateUniqueId(`assistant-${this.seq}`);
   }
 
+  #hasActivityInCurrentTurn() {
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      const it = this.items[i];
+      if (!it) continue;
+      if (it.role === "turn_summary") break;
+      if (it.role === "assistant" || it.role === "tool") return true;
+      if (it.role === "user" && it.delivery !== "steer") break;
+    }
+    return false;
+  }
+
   #resetState() {
     this.timelineEpoch = createTimelineEpoch();
     this.items = [];
@@ -1172,11 +1311,21 @@ export class SessionTimeline {
     this.assistantById.clear();
     this.toolById.clear();
     this.activeAssistantId = null;
+    this.activeTurnStartedAt = null;
     this.meta.pendingRequests = [];
     this.meta.queue = { steering: [], followUp: [] };
     this.meta.streaming = false;
     this.meta.compacting = false;
+    const nextDraftRev = (Number.isInteger(this.meta.draftRev) ? this.meta.draftRev : 0) + 1;
     this.meta.draft = null;
+    this.meta.draftRev = nextDraftRev;
+    this.meta.draftState = {
+      text: "",
+      rev: nextDraftRev,
+      reason: "reset",
+      updatedAt: Date.now(),
+      sourceClientId: null,
+    };
     this.meta.usage = createEmptyUsage();
   }
 
@@ -1275,6 +1424,8 @@ export class SessionTimeline {
       items: structuredClone(this.items),
       eventLog: includeEventLog ? structuredClone(this.eventLog) : [],
       activeAssistantId: this.activeAssistantId,
+      activeTurnStartedAt: this.activeTurnStartedAt,
+      subagentCompletion: this.subagentCompletion.exportState(),
     };
   }
 
@@ -1282,6 +1433,68 @@ export class SessionTimeline {
     if (!snapshot || typeof snapshot !== "object") return;
     if (snapshot.meta && typeof snapshot.meta === "object") {
       const incoming = structuredClone(snapshot.meta);
+      const validReasons = new Set(["none", "edit", "clear", "submit", "reset"]);
+      const incomingDraftState =
+        incoming.draftState && typeof incoming.draftState === "object" ? incoming.draftState : null;
+      const incomingDraft =
+        incoming.draft &&
+        typeof incoming.draft === "object" &&
+        typeof incoming.draft.text === "string" &&
+        incoming.draft.text.length > 0
+          ? incoming.draft
+          : null;
+      const restoredDraftRev =
+        Number.isInteger(incomingDraftState?.rev) && incomingDraftState.rev >= 0
+          ? incomingDraftState.rev
+          : Number.isInteger(incoming.draftRev) && incoming.draftRev >= 0
+            ? incoming.draftRev
+            : Number.isInteger(incomingDraft?.rev) && incomingDraft.rev >= 0
+              ? incomingDraft.rev
+              : incomingDraft
+                ? 1
+                : 0;
+      const restoredDraftText =
+        typeof incomingDraftState?.text === "string"
+          ? incomingDraftState.text
+          : incomingDraft?.text ?? "";
+      const restoredDraftSource =
+        typeof incomingDraftState?.sourceClientId === "string" && incomingDraftState.sourceClientId.trim()
+          ? incomingDraftState.sourceClientId.trim()
+          : typeof incomingDraft?.sourceClientId === "string" && incomingDraft.sourceClientId.trim()
+            ? incomingDraft.sourceClientId.trim()
+            : null;
+      const restoredDraftUpdatedAt = Number.isFinite(incomingDraftState?.updatedAt)
+        ? incomingDraftState.updatedAt
+        : Number.isFinite(incomingDraft?.updatedAt)
+          ? incomingDraft.updatedAt
+          : restoredDraftText.length > 0
+            ? Date.now()
+            : 0;
+      const restoredDraftReason = validReasons.has(incomingDraftState?.reason)
+        ? incomingDraftState.reason
+        : restoredDraftText.length > 0
+          ? "edit"
+          : restoredDraftRev > 0
+            ? "clear"
+            : "none";
+      const normalizedDraftState = {
+        text: restoredDraftText,
+        rev: restoredDraftRev,
+        reason: restoredDraftReason,
+        updatedAt: restoredDraftUpdatedAt,
+        sourceClientId: restoredDraftSource,
+      };
+      const normalizedDraft =
+        restoredDraftText.length > 0
+          ? {
+              text: restoredDraftText,
+              rev: restoredDraftRev,
+              reason: "edit",
+              updatedAt: restoredDraftUpdatedAt,
+              sourceClientId: restoredDraftSource,
+            }
+          : null;
+
       this.meta = {
         ...this.meta,
         ...incoming,
@@ -1297,20 +1510,9 @@ export class SessionTimeline {
           ? incoming.availableThinkingLevels
           : [],
         commands: Array.isArray(incoming.commands) ? incoming.commands : [],
-        draft:
-          incoming.draft &&
-          typeof incoming.draft === "object" &&
-          typeof incoming.draft.text === "string" &&
-          incoming.draft.text.length > 0
-            ? {
-                text: incoming.draft.text,
-                updatedAt: Number.isFinite(incoming.draft.updatedAt) ? incoming.draft.updatedAt : Date.now(),
-                sourceClientId:
-                  typeof incoming.draft.sourceClientId === "string" && incoming.draft.sourceClientId.trim()
-                    ? incoming.draft.sourceClientId.trim()
-                    : null,
-              }
-            : null,
+        draft: normalizedDraft,
+        draftRev: restoredDraftRev,
+        draftState: normalizedDraftState,
       };
     }
     this.seq = Number.isInteger(snapshot.seq) && snapshot.seq >= 0 ? snapshot.seq : 0;
@@ -1339,6 +1541,13 @@ export class SessionTimeline {
     }
     if (typeof snapshot.activeAssistantId === "string" && this.assistantById.has(snapshot.activeAssistantId)) {
       this.activeAssistantId = snapshot.activeAssistantId;
+    }
+    this.activeTurnStartedAt =
+      Number.isFinite(snapshot.activeTurnStartedAt) && snapshot.activeTurnStartedAt > 0
+        ? snapshot.activeTurnStartedAt
+        : null;
+    if (snapshot.subagentCompletion) {
+      this.subagentCompletion.restoreState(snapshot.subagentCompletion);
     }
   }
 

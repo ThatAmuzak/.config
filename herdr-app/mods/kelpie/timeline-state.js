@@ -102,6 +102,7 @@ export function createTimelineState() {
     assistantById: new Map(),
     toolById: new Map(),
     activeAssistantId: null,
+    activeTurnStartedAt: null,
   };
 }
 
@@ -181,6 +182,7 @@ export function applySnapshot(state, snapshot) {
   if (!isDelta) {
     hydrateItems(state, Array.isArray(snapshot.timeline) ? snapshot.timeline : []);
     state.seq = Number.isInteger(snapshot.seq) ? snapshot.seq : 0;
+    state.activeTurnStartedAt = deriveActiveTurnStartedAt(state);
   }
   if (Array.isArray(snapshot.events)) {
     for (const ev of snapshot.events) applyEvent(state, ev);
@@ -234,6 +236,30 @@ function ensureTool(state, id, event) {
     state.items.push(item);
   }
   return item;
+}
+
+function deriveActiveTurnStartedAt(state) {
+  if (!state?.meta?.streaming) return null;
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const it = state.items[i];
+    if (!it) continue;
+    if (it.role === "turn_summary") return null;
+    if (it.role === "user" && it.delivery !== "steer") {
+      return Number.isFinite(it.ts) && it.ts > 0 ? it.ts : null;
+    }
+  }
+  return null;
+}
+
+function hasActivityInCurrentTurn(items) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (!it) continue;
+    if (it.role === "turn_summary") break;
+    if (it.role === "assistant" || it.role === "tool") return true;
+    if (it.role === "user" && it.delivery !== "steer") break;
+  }
+  return false;
 }
 
 function finalizeActiveAssistant(state) {
@@ -316,6 +342,7 @@ export function applyEvent(state, event) {
     case "session_ready": {
       if (event.replace) {
         state.items = [];
+        state.activeTurnStartedAt = null;
         rebuildIndexes(state);
       }
       meta.status = "idle";
@@ -343,6 +370,7 @@ export function applyEvent(state, event) {
     case "session_reset": {
       sessionReset = true;
       hydrateItems(state, Array.isArray(event.history) ? event.history : []);
+      state.activeTurnStartedAt = null;
       meta.status = "idle";
       meta.streaming = false;
       meta.compacting = false;
@@ -391,19 +419,59 @@ export function applyEvent(state, event) {
     case "turn_started": {
       meta.status = "working";
       meta.streaming = true;
+      if (!Number.isFinite(state.activeTurnStartedAt) || state.activeTurnStartedAt <= 0) {
+        state.activeTurnStartedAt = Number.isFinite(event.ts) && event.ts > 0 ? event.ts : Date.now();
+      }
       break;
     }
 
     case "turn_completed": {
+      const ts = Number.isFinite(event.ts) && event.ts > 0 ? event.ts : Date.now();
+      const startedAt = state.activeTurnStartedAt;
+      let turnDurationMs = null;
+      if (Number.isFinite(event.turnDurationMs) && event.turnDurationMs >= 0) {
+        turnDurationMs = Math.round(event.turnDurationMs);
+      } else if (Number.isFinite(event.usage?.turnDurationMs) && event.usage.turnDurationMs >= 0) {
+        turnDurationMs = Math.round(event.usage.turnDurationMs);
+      } else if (Number.isFinite(startedAt) && startedAt > 0 && ts >= startedAt) {
+        turnDurationMs = Math.max(0, Math.round(ts - startedAt));
+      }
+      state.activeTurnStartedAt = null;
       meta.streaming = false;
       meta.status = event.aborted ? "idle" : event.error ? "error" : "idle";
       finalizeActiveAssistant(state);
       if (event.usage) mergeUsage(meta, event.usage);
+      if (!event.aborted && !event.error) {
+        const summaryFromEvent =
+          event.turnSummaryItem && event.turnSummaryItem.role === "turn_summary"
+            ? event.turnSummaryItem
+            : null;
+        const summaryId = summaryFromEvent?.id || `turn-summary-${state.seq}`;
+        const alreadyExists = state.items.some(
+          (it) => it && it.role === "turn_summary" && it.id === summaryId
+        );
+        const durMs = Number.isFinite(summaryFromEvent?.durationMs)
+          ? summaryFromEvent.durationMs
+          : turnDurationMs;
+        if (!alreadyExists && durMs !== null && hasActivityInCurrentTurn(state.items)) {
+          state.items.push(
+            bumpRev({
+              id: summaryId,
+              role: "turn_summary",
+              durationMs: durMs,
+              ts: Number.isFinite(summaryFromEvent?.ts) ? summaryFromEvent.ts : ts,
+            })
+          );
+        }
+      }
       turnCompleted = true;
       break;
     }
 
     case "user_message": {
+      if (!meta.streaming && event.delivery !== "steer") {
+        state.activeTurnStartedAt = Number.isFinite(event.ts) && event.ts > 0 ? event.ts : Date.now();
+      }
       const userItem = bumpRev({
         id: event.messageId || `user-${state.seq}`,
         role: "user",

@@ -1378,7 +1378,7 @@ test("M3: revoking a mobile token closes live WS connections with code 4001 on m
   }
 });
 
-test("M4: mobile tokens cannot invoke POST /shutdown, WS read_clipboard, or WS resolve_media", async () => {
+test("M4: mobile tokens cannot invoke POST /shutdown or WS read_clipboard, and resolve_media is path-scoped", async () => {
   const dir = makeTempDir("mobile-scope-");
   const tokensFile = path.join(dir, "mobile-tokens.json");
   const daemon = await startDaemon({
@@ -1409,15 +1409,18 @@ test("M4: mobile tokens cannot invoke POST /shutdown, WS read_clipboard, or WS r
     });
     assert.equal(healthRes.status, 200);
 
-    // WS read_clipboard and resolve_media rejected for mobile token
+    // WS read_clipboard rejected for mobile token; resolve_media is allowed but path-scoped (no probing outside session scope)
     const mWs = await createWsClient(
       `${daemon.state.wsUrl}?token=${encodeURIComponent(mobile.token)}`
     );
     await assert.rejects(() => mWs.send("read_clipboard"), /Forbidden for mobile token/);
-    await assert.rejects(
-      () => mWs.send("resolve_media", { paths: ["foo.png"], cwd: dir }),
-      /Forbidden for mobile token/
-    );
+    const outsidePng = path.join(dir, "foo.png");
+    fs.writeFileSync(outsidePng, Buffer.from("not-in-session-scope"));
+    const mobileResolved = await mWs.send("resolve_media", {
+      paths: ["foo.png", outsidePng],
+      cwd: dir,
+    });
+    assert.deepEqual(mobileResolved, { items: { "foo.png": null, [outsidePng]: null } });
     await mWs.close();
 
     // Desktop token can still invoke resolve_media

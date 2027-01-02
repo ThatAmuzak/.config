@@ -17,6 +17,7 @@ import {
   computeContextPercent,
   formatError,
 } from "../protocol.mjs";
+import { mergeClaudeRateLimitEvent, normalizeClaudeUsagePayload } from "../quota.mjs";
 import {
   buildChildEnv,
   buildMediaCtx,
@@ -767,6 +768,8 @@ export class ClaudeStreamJsonAdapter {
     this.contextTokens = null;
     this.baseTotals = zeroUsageTotals({ costUsd: 0 });
     this.lastProcessCostUsd = 0;
+    this.accountInfo = null;
+    this.liveRateLimits = new Map();
 
     this.toolMeta = new Map();
     this.streamingToolsByIndex = new Map();
@@ -1058,6 +1061,49 @@ export class ClaudeStreamJsonAdapter {
     return { usage };
   }
 
+  async getUsage() {
+    const checkedAt = new Date().toISOString();
+    let getUsageRes = null;
+    let probeErr = null;
+    if (!this.closed && !this.exited && this.proc?.stdin?.writable) {
+      try {
+        getUsageRes = await this.#sendControlRequest(
+          { subtype: "get_usage", skip_behaviors: true },
+          10000
+        );
+      } catch (err) {
+        probeErr = err;
+      }
+    }
+
+    if (getUsageRes || this.liveRateLimits.size > 0) {
+      return normalizeClaudeUsagePayload(
+        getUsageRes || {},
+        this.liveRateLimits,
+        this.accountInfo,
+        checkedAt
+      );
+    }
+
+    if (probeErr) {
+      return {
+        harness: "claude",
+        checkedAt,
+        plan: stringField(this.accountInfo?.subscriptionType) || null,
+        account: stringField(this.accountInfo?.emailAddress) || null,
+        description: null,
+        groups: [],
+        credits: null,
+        unavailable: {
+          reason: "probe_failed",
+          message: `Failed to fetch Claude usage: ${formatError(probeErr)}`,
+        },
+      };
+    }
+
+    return normalizeClaudeUsagePayload({}, this.liveRateLimits, this.accountInfo, checkedAt);
+  }
+
   async respondToRequest(requestId, payload = {}) {
     if (!requestId) throw new Error("requestId is required");
     const pending = this.pendingPrompts.get(requestId);
@@ -1344,6 +1390,10 @@ export class ClaudeStreamJsonAdapter {
     if (permMode) {
       this.currentMode = permMode;
     }
+
+    if (rec.account && typeof rec.account === "object") {
+      this.accountInfo = rec.account;
+    }
   }
 
   #setCurrentModelById(modelId) {
@@ -1421,6 +1471,8 @@ export class ClaudeStreamJsonAdapter {
     this.sessionName = null;
     this.baseTotals = zeroUsageTotals({ costUsd: 0 });
     this.lastProcessCostUsd = 0;
+    this.accountInfo = null;
+    this.liveRateLimits = new Map();
   }
 
   #ensureAssistantBlock(blockType) {
@@ -1500,7 +1552,17 @@ export class ClaudeStreamJsonAdapter {
       return;
     }
 
+    if (msg.type === "rate_limit_event") {
+      if (msg.rate_limit_info && typeof msg.rate_limit_info === "object") {
+        mergeClaudeRateLimitEvent(this.liveRateLimits, msg.rate_limit_info);
+      }
+      return;
+    }
+
     if (msg.type === "assistant") {
+      if (msg.api_error_params?.rate_limit_info && typeof msg.api_error_params.rate_limit_info === "object") {
+        mergeClaudeRateLimitEvent(this.liveRateLimits, msg.api_error_params.rate_limit_info);
+      }
       if (msg.parent_tool_use_id) return;
       this.#handleAssistantMessage(msg);
       return;
